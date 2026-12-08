@@ -124,5 +124,147 @@
     "imsIPSecModes": [
       "trans"
     ]
+  },
+  {
+    "mcc": "214",
+    "mnc": "22",
+    "epdg": "epdg.epc.mnc022.mcc214.pub.3gppnetwork.org",
+    "dhGroups": [
+      14,
+      2,
+      5
+    ],
+    "imsIPSecIntegrityAlgorithms": [
+      "hmac-sha-1-96",
+      "hmac-md5-96"
+    ],
+    "imsIPSecEncryptionAlgorithms": [
+      "null",
+      "aes-cbc"
+    ],
+    "imsIPSecModes": [
+      "trans"
+    ],
+    "imsVoice": {
+      "codecs": [
+        {
+          "name": "AMR-WB",
+          "payloadTypes": [
+            100
+          ],
+          "clockRate": 16000
+        },
+        {
+          "name": "AMR-WB",
+          "payloadTypes": [
+            105
+          ],
+          "clockRate": 16000,
+          "octetAlign": true
+        },
+        {
+          "name": "AMR",
+          "payloadTypes": [
+            98
+          ],
+          "clockRate": 8000,
+          "modeSet": "0,2,4,7"
+        },
+        {
+          "name": "AMR",
+          "payloadTypes": [
+            103
+          ],
+          "clockRate": 8000,
+          "octetAlign": true,
+          "modeSet": "0,2,4,7"
+        },
+        {
+          "name": "telephone-event",
+          "payloadTypes": [
+            96
+          ],
+          "clockRate": 16000
+        },
+        {
+          "name": "telephone-event",
+          "payloadTypes": [
+            97
+          ],
+          "clockRate": 8000
+        }
+      ]
+    }
+  },
+  {
+    "mcc": "214",
+    "mnc": "04",
+    "epdg": "epdg.epc.mnc004.mcc214.pub.3gppnetwork.org",
+    "dhGroups": [
+      14,
+      2,
+      5
+    ],
+    "imsIPSecIntegrityAlgorithms": [
+      "hmac-sha-1-96",
+      "hmac-md5-96"
+    ],
+    "imsIPSecEncryptionAlgorithms": [
+      "null",
+      "aes-cbc"
+    ],
+    "imsIPSecModes": [
+      "trans"
+    ],
+    "imsVoice": {
+      "codecs": [
+        {
+          "name": "AMR-WB",
+          "payloadTypes": [
+            100
+          ],
+          "clockRate": 16000
+        },
+        {
+          "name": "AMR-WB",
+          "payloadTypes": [
+            105
+          ],
+          "clockRate": 16000,
+          "octetAlign": true
+        },
+        {
+          "name": "AMR",
+          "payloadTypes": [
+            98
+          ],
+          "clockRate": 8000,
+          "modeSet": "0,2,4,7"
+        },
+        {
+          "name": "AMR",
+          "payloadTypes": [
+            103
+          ],
+          "clockRate": 8000,
+          "octetAlign": true,
+          "modeSet": "0,2,4,7"
+        },
+        {
+          "name": "telephone-event",
+          "payloadTypes": [
+            96
+          ],
+          "clockRate": 16000
+        },
+        {
+          "name": "telephone-event",
+          "payloadTypes": [
+            97
+          ],
+          "clockRate": 8000
+        }
+      ]
+    }
   }
 ]
