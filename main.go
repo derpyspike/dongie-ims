@@ -35,7 +35,7 @@ import (
 //go:embed carriers.json
 var defaultCarriers []byte
 
-var version = "0.3.0"
+var version = "0.4.0"
 
 func main() {
 	var (
@@ -50,6 +50,7 @@ func main() {
 		logLevel = flag.String("log-level", "info", "debug|info|warn|error (ims-go internals log at warn unless debug)")
 		vmFile   = flag.String("voicemail-file", "/var/lib/dongie/ims-voicemail.json", "voicemail settings, written by dongie (missing = off)")
 		greetWAV = flag.String("greeting", "/var/lib/dongie/ims-greeting.wav", "voicemail greeting: WAV, PCM 16-bit mono 16 kHz (dongie converts uploads)")
+		sipFile  = flag.String("sip-file", "/var/lib/dongie/ims-sip.json", "phone apps (SIP) settings, written by dongie (missing = off)")
 		modeFile = flag.String("mode-file", "/var/lib/dongie/ims-mode", "access mode chosen in dongie: vowifi | volte | volte+vowifi | vowifi+volte (missing = vowifi)")
 		showVer  = flag.Bool("version", false, "print version")
 	)
@@ -99,7 +100,9 @@ func main() {
 	}
 	reload := make(chan struct{}, 1)
 	vm := &voicemail{st: st, log: log, configPath: *vmFile, greeting: *greetWAV, flashDir: filepath.Join(*stateDir, "voicemail")}
-	srv, err := serveAPI(*socket, *group, st, br, vm, reload, log)
+	sp := newSIPServer(imsBackend{st: st, br: br}, *sipFile, log)
+	go sp.run(ctx)
+	srv, err := serveAPI(*socket, *group, st, br, vm, sp, reload, log)
 	if err != nil {
 		log.Error("api socket", "err", err)
 		os.Exit(1)
@@ -150,7 +153,7 @@ func main() {
 			}
 		}(idx > 0)
 		started := time.Now()
-		err := runSession(sctx, access, st, br, vm, guard, sessionConfig{qmiDev: *qmiDev, imei: *imei, profiles: &profiles, log: log, imsLog: imsLog})
+		err := runSession(sctx, access, st, br, vm, sp, guard, sessionConfig{qmiDev: *qmiDev, imei: *imei, profiles: &profiles, log: log, imsLog: imsLog})
 		close(done)
 		cancel()
 		if ctx.Err() != nil {
@@ -235,7 +238,7 @@ type sessionConfig struct {
 
 // runSession opens the modem, registers and serves events until the client
 // fails for good, stays unregistered too long, or ctx is cancelled.
-func runSession(ctx context.Context, access string, st *state, br *bridge, vm *voicemail, guard *simGuard, c sessionConfig) error {
+func runSession(ctx context.Context, access string, st *state, br *bridge, vm *voicemail, sp *sipServer, guard *simGuard, c sessionConfig) error {
 	// Which SIM is in? Asked from ModemManager, which doesn't touch the SIM's
 	// file system the way ims-go does.
 	code, err := simCode(ctx)
@@ -299,6 +302,7 @@ func runSession(ctx context.Context, access string, st *state, br *bridge, vm *v
 		if s := br.current(); s != nil {
 			s.close("IMS session ended")
 		}
+		sp.closeAll("IMS session ended")
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		done := make(chan struct{})
@@ -372,13 +376,15 @@ func runSession(ctx context.Context, access string, st *state, br *bridge, vm *v
 					_ = in.Call.Reject(rctx, 486, "Busy Here")
 				}()
 			} else {
-				go vm.maybeTake(ctx, id, in) // does nothing unless voicemail is on
+				go vm.maybeTake(ctx, id, in)  // does nothing unless voicemail is on
+				go sp.ring(id, in.FromNumber) // does nothing unless a phone app is registered
 			}
 		case ev, ok := <-voice.Events:
 			if ok {
 				if e := st.callEvent(ev); e != nil && e.Ended {
 					c.log.Info("call ended", "id", e.ID, "result", e.Result, "cause", ev.Cause)
 					go br.callEnded(e.ID)
+					go sp.callEnded(e.ID)
 				}
 			}
 		case m, ok := <-sms.Incoming:

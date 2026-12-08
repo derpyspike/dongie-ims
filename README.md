@@ -41,6 +41,27 @@ phone network ⇄ ePDG ⇄ IMS RTP (AMR-WB / AMR) ⇄ dongie-ims: decode ⇄ 16 
 - Browsers allow the microphone only over HTTPS: `tailscale serve --bg --https=443 http://<ts-ip>:8040`
   (tailnet only, **no Funnel**)
 
+### Phone apps (SIP)
+
+```
+phone network ⇄ IMS RTP (AMR-WB / AMR) ⇄ dongie-ims: decode ⇄ 16 kHz PCM ⇄ G.722 or G.711 ⇄ RTP ⇄ SIP app
+```
+
+A softphone (Linphone, Zoiper, … or an Asterisk) can register and take or make the SIM's
+calls like the browser does. Off by default; dongie's Mobile tab turns it on and manages
+the accounts.
+
+- SIP over UDP and TCP on one port (5060), digest login, answered only for the tailnet,
+  the hotspot, USB and the stick itself. No TLS/SRTP: the tailnet or the hotspot's WPA
+  carry it
+- Audio: G.722 (HD), else PCMA / PCMU, plain RTP on UDP 40100-40199 (the browser calls' range)
+- An incoming call rings in the browser and in every registered app; the first to answer
+  gets it. Declining in an app (603) rejects the call
+- Keys (DTMF) as RTP events (RFC 4733) or SIP INFO
+- One call at a time. Android apps can stay registered in the background; iOS suspends
+  SIP apps, so an iPhone rings only while the app is open
+- SIP stack: [emiago/sipgo](https://github.com/emiago/sipgo) (BSD-2-Clause)
+
 ## Status
 
 | | |
@@ -51,7 +72,8 @@ phone network ⇄ ePDG ⇄ IMS RTP (AMR-WB / AMR) ⇄ dongie-ims: decode ⇄ 16 
 | Outgoing calls | ✅ code done (dialer in dongie, charged to the SIM), not tested on the network yet |
 | VoLTE (IMS PDN on the modem) | ✅ registration in ~1-1.5 s, incoming call answered with AMR-WB (echo test, 2026-11-26, Orange ES) |
 | Fallback between VoWiFi and VoLTE | ✅ VoWiFi blocked → VoLTE registered ~10 s later; primary retried every 15 min while no call is up |
-| Voicemail on the stick | ✅ takes unanswered calls (after N s or at once), greeting (own WAV / beep / none), records until hang-up (max 10-300 s); 16.5 s message from a 17.5 s call kept its pauses (2026-11-26) |
+| Phone apps (SIP) | 🧪 new: tested against pjsua and in unit tests (register, calls both ways, audio, keys); not yet with a real call on the network |
+| Voicemail on the stick | ✅ takes unanswered calls (after N s or at once), greeting (own WAV / dial-up modem or fax handshake / beep / none), records until hang-up (max 10-300 s); 16.5 s message from a 17.5 s call kept its pauses (2026-11-26) |
 
 ## VoLTE
 
@@ -113,7 +135,8 @@ The binary is a static ~18 MB build and uses ~11 MB of RAM when idle. The unit c
 | `-imei` | from ModemManager | terminal IMEI (the stick's own; no spoofing) |
 | `-on-call` | `ring` | `ring` lets the network decide (voicemail / no answer); `reject` sends 486 Busy |
 | `-mode-file` | `/var/lib/dongie/ims-mode` | access mode, written by dongie (see [Modes](#modes)) |
-| `-voicemail-file` | `/var/lib/dongie/ims-voicemail.json` | voicemail settings, written by dongie: `mode` off/delay/now, `delay_secs`, `greeting` none/beep/file, `max_secs`, `persist` (flash `<state-dir>/voicemail`, else RAM `/run/dongie-ims/voicemail`; 30 messages / 20 MB max) |
+| `-voicemail-file` | `/var/lib/dongie/ims-voicemail.json` | voicemail settings, written by dongie: `mode` off/delay/now, `delay_secs`, `greeting` none/beep/modem/fax/file (modem: a synthesized ~8 s 56K dial-up handshake; fax: a ~12 s Group 3 fax answer with real T.30 frames; both then the beep), `max_secs`, `unknown_only` (calls from contacts are left alone; dongie writes their numbers and the SIM's country code to `ims-known.json` next to this file), `persist` (flash `<state-dir>/voicemail`, else RAM `/run/dongie-ims/voicemail`; 30 messages / 20 MB max) |
+| `-sip-file` | `/var/lib/dongie/ims-sip.json` | phone apps, written by dongie: `enabled`, `port`, `accounts` as `{user, ha1}` with `ha1` = hex MD5 of `user:dongie:password` (the SIP digest hash; the password itself isn't stored). Accounts are read on every request |
 | `-greeting` | `/var/lib/dongie/ims-greeting.wav` | the greeting: WAV PCM 16-bit mono 16 kHz, up to 60 s (dongie's page converts uploads/recordings) |
 | `-log-level` | `info` | `debug` also turns on ims-go's SIP traces (these contain phone numbers) |
 
@@ -130,7 +153,9 @@ curl --unix-socket /run/dongie-ims/api.sock http://x/v1/status
 | `GET /v1/voicemail` | recordings (`id`, `from`, `at`, `secs`, `codec`, `stored`) + settings |
 | `GET /v1/voicemail/{id}.wav` | a recording as WAV (16 kHz mono; stored as G.722) |
 | `DELETE /v1/voicemail/{id}` | delete one |
-| `GET /v1/calls` | RAM call log (last 50) |
+| `GET /v1/sip` | phone apps: `enabled`, `listening`, `port`, `error`, `apps` (`user`, `agent`, `addr`, `transport`, `expires`), `call` / `call_user` |
+| `POST /v1/sip/reload` | re-read the phone-app settings (on/off, port) |
+| `GET /v1/calls` | RAM call log (last 50); `phone` = the app account that took or made the call |
 | `GET /v1/messages?after=N` | SMS received over IMS with id > N (last 100) |
 | `POST /v1/calls/{id}/reject` | reject a ringing call |
 | `POST /v1/calls/{id}/answer` | `{"sdp": offer}` → `{"sdp": answer}`: answer and bridge to the browser |

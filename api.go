@@ -26,7 +26,9 @@ import (
 //	POST /v1/calls/{id}/hangup  end the browser call / cancel dialing
 //	POST /v1/calls/{id}/dtmf    {"digits": "123#"}
 //	POST /v1/dial               {"to": "+34…", "sdp": offer} -> {"id", "sdp"}
-func serveAPI(path, group string, st *state, br *bridge, vm *voicemail, reload chan<- struct{}, log *slog.Logger) (*http.Server, error) {
+//	GET  /v1/sip                phone apps: server state and who is registered
+//	POST /v1/sip/reload         re-read the phone-app settings
+func serveAPI(path, group string, st *state, br *bridge, vm *voicemail, sp *sipServer, reload chan<- struct{}, log *slog.Logger) (*http.Server, error) {
 	_ = os.Remove(path)
 	ln, err := net.Listen("unix", path)
 	if err != nil {
@@ -61,6 +63,14 @@ func serveAPI(path, group string, st *state, br *bridge, vm *voicemail, reload c
 		}
 		writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
 	})
+	// phone apps (SIP): who is registered; dongie wrote new settings
+	mux.HandleFunc("GET /v1/sip", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, sp.status())
+	})
+	mux.HandleFunc("POST /v1/sip/reload", func(w http.ResponseWriter, r *http.Request) {
+		sp.reload()
+		writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
+	})
 	// voicemail: list, play (WAV), delete. Settings and greeting are files dongie writes.
 	mux.HandleFunc("GET /v1/voicemail", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"voicemail": vm.list(), "config": readVMConfig(vm.configPath)})
@@ -71,6 +81,23 @@ func serveAPI(path, group string, st *state, br *bridge, vm *voicemail, reload c
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such voicemail"})
 			return
 		}
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		_, _ = w.Write(b)
+	})
+	// the built-in modem/fax greetings, for the page to preview
+	mux.HandleFunc("GET /v1/greeting/{kind}", func(w http.ResponseWriter, r *http.Request) {
+		var pcm []int16
+		switch r.PathValue("kind") {
+		case "modem":
+			pcm = modemGreeting()
+		case "fax":
+			pcm = faxGreeting()
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such greeting"})
+			return
+		}
+		b := wavBytes(append(pcm, beep()...))
 		w.Header().Set("Content-Type", "audio/wav")
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 		_, _ = w.Write(b)
@@ -130,7 +157,7 @@ func serveAPI(path, group string, st *state, br *bridge, vm *voicemail, reload c
 	})
 	mux.HandleFunc("POST /v1/calls/{id}/hangup", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
-		if br.hangup(id) {
+		if br.hangup(id) || sp.hangup(id) {
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
@@ -179,6 +206,10 @@ func serveAPI(path, group string, st *state, br *bridge, vm *voicemail, reload c
 		client := st.currentClient()
 		if client == nil || !st.snapshot().Registered {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "not registered on IMS"})
+			return
+		}
+		if sp.current() != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "a phone app has a call"})
 			return
 		}
 		id, sdp, err := br.dial(client, to, req.SDP)

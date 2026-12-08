@@ -4,8 +4,8 @@ package main
 
 // Voicemail on the stick: an incoming call nobody takes (after N seconds, or
 // right away) is answered here, a greeting is played (an uploaded/recorded WAV,
-// a beep, or nothing), and the caller is recorded until they hang up or the
-// maximum length is reached. Taking the call means the carrier's own voicemail
+// a dial-up modem or fax handshake, a beep, or nothing), and the caller is recorded
+// until they hang up or the maximum length is reached. Taking the call means the carrier's own voicemail
 // never kicks in.
 //
 // dongie (unprivileged) writes the settings and the greeting into its state
@@ -43,9 +43,11 @@ const (
 type vmConfig struct {
 	Mode     string `json:"mode"`       // off | delay | now
 	Delay    int    `json:"delay_secs"` // for "delay": ring this long in the browser first
-	Greeting string `json:"greeting"`   // none | beep | file
+	Greeting string `json:"greeting"`   // none | beep | modem | fax | file
 	MaxSecs  int    `json:"max_secs"`   // longest recording
 	Persist  bool   `json:"persist"`    // store on flash (dongie's persist)
+	// only take calls from numbers that aren't contacts (ims-known.json)
+	UnknownOnly bool `json:"unknown_only"`
 }
 
 func readVMConfig(path string) vmConfig {
@@ -58,7 +60,7 @@ func readVMConfig(path string) vmConfig {
 	}
 	c.Delay = min(max(c.Delay, 1), 120)
 	c.MaxSecs = min(max(c.MaxSecs, 10), 300)
-	if c.Greeting != "none" && c.Greeting != "file" {
+	if c.Greeting != "none" && c.Greeting != "file" && c.Greeting != "modem" && c.Greeting != "fax" {
 		c.Greeting = "beep"
 	}
 	return c
@@ -138,6 +140,10 @@ func (v *voicemail) maybeTake(ctx context.Context, id uint64, in ims.IncomingCal
 	if cfg.Mode == "off" {
 		return
 	}
+	if cfg.UnknownOnly && readKnown(filepath.Join(filepath.Dir(v.configPath), "ims-known.json")).isKnown(in.FromNumber) {
+		v.log.Info("voicemail: caller is a contact, leaving the call alone", "id", id)
+		return
+	}
 	if cfg.Mode == "delay" {
 		select {
 		case <-ctx.Done():
@@ -190,6 +196,12 @@ func (v *voicemail) record(ctx context.Context, call *imsvoice.Call, cfg vmConfi
 			v.log.Warn("voicemail: greeting file", "err", err)
 		}
 		out = append(out, make([]int16, 4800)...) // 0.3 s gap
+		out = append(out, beep()...)
+	case "modem":
+		out = append(out, modemGreeting()...)
+		out = append(out, beep()...)
+	case "fax":
+		out = append(out, faxGreeting()...)
 		out = append(out, beep()...)
 	case "beep":
 		out = append(out, beep()...)
@@ -361,7 +373,11 @@ func (v *voicemail) wav(id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	pcm := g722.NewDecoder().Decode(make([]int16, 0, len(code)*2), code)
+	return wavBytes(g722.NewDecoder().Decode(make([]int16, 0, len(code)*2), code)), nil
+}
+
+// wavBytes wraps 16 kHz mono PCM in a WAV header.
+func wavBytes(pcm []int16) []byte {
 	out := make([]byte, 44+2*len(pcm))
 	copy(out[0:], "RIFF")
 	binary.LittleEndian.PutUint32(out[4:], uint32(36+2*len(pcm)))
@@ -378,7 +394,7 @@ func (v *voicemail) wav(id string) ([]byte, error) {
 	for i, s := range pcm {
 		binary.LittleEndian.PutUint16(out[44+2*i:], uint16(s))
 	}
-	return out, nil
+	return out
 }
 
 func (v *voicemail) remove(id string) bool {

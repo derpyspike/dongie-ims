@@ -53,6 +53,7 @@ type Call struct {
 	Voicemail  string   `json:"voicemail,omitempty"`      // id of the recording (result "voicemail")
 	VoiceSecs  int      `json:"voicemail_secs,omitempty"` // its length
 	Browser    string   `json:"browser,omitempty"`        // WebRTC state of the browser leg
+	Phone      string   `json:"phone,omitempty"`          // phone-app account that took or made the call
 	answered   bool
 	byVM       bool // taken by the stick's voicemail
 	rejected   bool
@@ -141,6 +142,14 @@ func (s *state) setCodec(id uint64, codec string) {
 	defer s.mu.Unlock()
 	if c := s.entry(id); c != nil {
 		c.Codec = codec
+	}
+}
+
+func (s *state) setPhone(id uint64, user string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.entry(id); c != nil {
+		c.Phone = user
 	}
 }
 

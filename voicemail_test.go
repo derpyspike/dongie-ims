@@ -97,3 +97,87 @@ func TestStoreWAVAndPrune(t *testing.T) {
 		t.Fatal("still there")
 	}
 }
+
+func TestModemGreeting(t *testing.T) {
+	a, b := modemGreeting(), modemGreeting()
+	if secs := float64(len(a)) / 16000; secs < 5 || secs > 10 {
+		t.Fatalf("modem greeting is %.1f s, want 5-10 s", secs)
+	}
+	peak := 0
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatal("modem greeting is not deterministic")
+		}
+		peak = max(peak, abs(int(a[i])))
+	}
+	if peak < 4000 || peak > 30000 {
+		t.Fatalf("modem greeting peak %d, want 4000-30000 (audible, no clipping)", peak)
+	}
+	if c := readVMConfigFrom(t, `{"greeting":"modem"}`); c.Greeting != "modem" {
+		t.Fatalf("greeting modem read back as %q", c.Greeting)
+	}
+}
+
+func TestFaxGreeting(t *testing.T) {
+	g := faxGreeting()
+	if secs := float64(len(g)) / 16000; secs < 10 || secs > 15 {
+		t.Fatalf("fax greeting is %.1f s, want 10-15 s", secs)
+	}
+	if c := readVMConfigFrom(t, `{"greeting":"fax"}`); c.Greeting != "fax" {
+		t.Fatalf("greeting fax read back as %q", c.Greeting)
+	}
+}
+
+// The FCS must come out right: a receiver checks the residue of frame+FCS,
+// which for CRC-16/X.25 is always 0xF0B8.
+func TestHDLCFrame(t *testing.T) {
+	bits := hdlcBits(1, []byte{0xff, 0x13, 0x84})
+	// drop the flags and unstuff
+	body := bits[8 : len(bits)-8]
+	var un []byte
+	ones := 0
+	for _, b := range body {
+		if ones == 5 {
+			ones = 0
+			if b != 0 {
+				t.Fatal("missing stuffed zero")
+			}
+			continue
+		}
+		un = append(un, b)
+		if b == 1 {
+			ones++
+		} else {
+			ones = 0
+		}
+	}
+	if len(un) != 5*8 {
+		t.Fatalf("got %d bits, want 40", len(un))
+	}
+	crc := uint16(0xffff)
+	for _, b := range un {
+		if (crc^uint16(b))&1 != 0 {
+			crc = crc>>1 ^ 0x8408
+		} else {
+			crc >>= 1
+		}
+	}
+	if crc != 0xf0b8 {
+		t.Fatalf("FCS residue %#x, want 0xf0b8", crc)
+	}
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func readVMConfigFrom(t *testing.T, js string) vmConfig {
+	p := filepath.Join(t.TempDir(), "vm.json")
+	if err := os.WriteFile(p, []byte(js), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return readVMConfig(p)
+}
