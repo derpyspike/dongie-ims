@@ -1,0 +1,65 @@
+# ims-go: RFC 4867 §8.2.2 AMR/AMR-WB octet-align negotiation & dual-mode defaults:
+# 1. Require local.OctetAlign == remote.OctetAlign during SDP negotiation so a
+#    bandwidth-efficient offer PT is never answered with octet-align=1.
+# 2. Prefer local codec order in chooseCodecPayloads so octet-aligned is picked
+#    when the remote offers both, with bandwidth-efficient as fallback.
+# 3. Include octet-aligned companion PTs in normalizeCodecs defaults so callers
+#    without custom imsVoice.codecs support both OA-only and BE-only carriers.
+# Drop once fixed upstream. Applied by scripts/vendor.sh.
+diff --git a/ims/voice/sdp_codec.go b/ims/voice/sdp_codec.go
+index e64f4df..4682df9 100644
+--- a/ims/voice/sdp_codec.go
++++ b/ims/voice/sdp_codec.go
+@@ -110,17 +110,17 @@ func chooseCodecPayloads(remote sdpOffer, local []AudioCodecConfig, payloadTypes
+ 	for _, payloadType := range payloadTypes {
+ 		wantedPayloads[payloadType] = struct{}{}
+ 	}
+-	for _, payload := range remote.Payloads {
+-		if len(wantedPayloads) > 0 {
+-			if _, ok := wantedPayloads[payload]; !ok {
++	for _, localCodec := range local {
++		for _, payload := range remote.Payloads {
++			if len(wantedPayloads) > 0 {
++				if _, ok := wantedPayloads[payload]; !ok {
++					continue
++				}
++			}
++			remoteCodec, ok := remote.Codecs[payload]
++			if !ok || remoteCodec.Name == CodecTelephoneEvent {
+ 				continue
+ 			}
+-		}
+-		remoteCodec, ok := remote.Codecs[payload]
+-		if !ok || remoteCodec.Name == CodecTelephoneEvent {
+-			continue
+-		}
+-		for _, localCodec := range local {
+ 			selected, ok := negotiateAudioCodec(localCodec, remoteCodec)
+ 			if !ok {
+ 				continue
+@@ -163,7 +163,10 @@ func negotiateAudioCodec(local, remote AudioCodecConfig) (AudioCodecConfig, bool
+ 
+ 	selected := cloneCodecConfig(local)
+ 	selected.Channels = max(remote.Channels, 1)
+-	selected.OctetAlign = local.OctetAlign || remote.OctetAlign
++	if (local.Name == CodecAMR || local.Name == CodecAMRWB) && local.OctetAlign != remote.OctetAlign {
++		return AudioCodecConfig{}, false
++	}
++	selected.OctetAlign = local.OctetAlign
+ 	if remote.ChAwRecv != nil {
+ 		selected.ChAwRecv = new(*remote.ChAwRecv)
+ 	}
+diff --git a/ims/voice/config.go b/ims/voice/config.go
+index f89d327..a18e096 100644
+--- a/ims/voice/config.go
++++ b/ims/voice/config.go
+@@ -361,7 +361,9 @@ func normalizeShortCodes(values []string) []string {
+ func normalizeCodecs(codecs []AudioCodecConfig) ([]AudioCodecConfig, error) {
+ 	if len(codecs) == 0 {
+ 		codecs = []AudioCodecConfig{
++			{Name: CodecAMRWB, PayloadTypes: []int{105}, ClockRate: 16000, OctetAlign: true},
+ 			{Name: CodecAMRWB, PayloadTypes: []int{104}, ClockRate: 16000},
++			{Name: CodecAMR, PayloadTypes: []int{103}, ClockRate: 8000, OctetAlign: true, ModeSet: "0,2,4,7"},
+ 			{Name: CodecAMR, PayloadTypes: []int{102}, ClockRate: 8000, ModeSet: "0,2,4,7"},
+ 			{Name: CodecPCMU, PayloadTypes: []int{0}, ClockRate: 8000},
+ 			{Name: CodecTelephoneEvent, PayloadTypes: []int{101}, ClockRate: 8000},

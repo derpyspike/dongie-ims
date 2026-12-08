@@ -1,0 +1,84 @@
+# ims-go: RFC 3264 / RFC 3556 SDP answer compliance for strict SBCs (Ericsson MTAS):
+# 1. Reuse the exact SDP (same o= session-id) sent in 183 Session Progress when
+#    answering with 200 OK instead of regenerating a new o= line.
+# 2. Clamp answer a=maxptime to min(cfg.MaxPTime, remote.MaxPTime).
+# 3. Mirror remote b=RS / b=RR RTCP bandwidth lines when present.
+# Drop once fixed upstream. Applied by scripts/vendor.sh.
+diff --git a/ims/voice/call.go b/ims/voice/call.go
+index 3edad23..b2e85ea 100644
+--- a/ims/voice/call.go
++++ b/ims/voice/call.go
+@@ -82,6 +82,26 @@ func (c *Call) Answer(ctx context.Context, offer MediaOffer) error {
+ 		// The delayed offer/answer exchange completed in reliable provisional response + PRACK.
+ 	} else if provisionalAnswer {
+ 		// The INVITE offer was already answered in a provisional response.
++		// RFC 3264: reuse the same SDP session (same o= line) in 200 OK.
++		c.mu.Lock()
++		answer = append([]byte(nil), c.localSDP...)
++		c.mu.Unlock()
++	} else if !c.delayedOffer && len(c.localSDP) > 0 {
++		// Unreliable 183 with SDP already answered the INVITE offer; reuse the
++		// same SDP (same o= line) so strict SBCs (Ericsson MTAS) do not send
++		// an immediate BYE after ACK.
++		c.mu.Lock()
++		answer = append([]byte(nil), c.localSDP...)
++		media = c.media
++		c.mu.Unlock()
++		if media.RemoteIP == nil || media.RemotePort == 0 {
++			selected, ok := chooseCodecPayloads(remoteOffer, selectOfferCodecs(cfg.Codecs, offer), nil)
++			if !ok {
++				return errors.New("answering call: no compatible codec for media rebuild")
++			}
++			dtmf, hasDTMF := chooseTelephoneEventForClock(remoteOffer, cfg.Codecs, selected.ClockRate)
++			media = negotiatedMedia(remoteOffer, selected, remoteOffer.PTime, nonZeroDuration(remoteOffer.MaxPTime, cfg.MaxPTime), dtmf, hasDTMF)
++		}
+ 	} else if c.delayedOffer {
+ 		answer, media, err = buildSDPOffer(cfg, c.endpoint.localIP(), localPort, offer)
+ 	} else {
+@@ -90,7 +110,7 @@ func (c *Call) Answer(ctx context.Context, offer MediaOffer) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	if !prackAnsweredOffer && !provisionalAnswer {
++	if answer != nil && !prackAnsweredOffer && !provisionalAnswer {
+ 		c.mu.Lock()
+ 		c.media = media
+ 		c.mu.Unlock()
+diff --git a/ims/voice/sdp.go b/ims/voice/sdp.go
+index 7192f0a..00278d8 100644
+--- a/ims/voice/sdp.go
++++ b/ims/voice/sdp.go
+@@ -159,8 +159,11 @@ func buildSDPAnswerWithState(cfg Config, localIP net.IP, localPort int, remote s
+ 		if ptime > 0 {
+ 			fmt.Fprintf(&b, "a=ptime:%s\r\n", formatSDPDuration(ptime))
+ 		}
+-		if cfg.MaxPTime > 0 {
+-			fmt.Fprintf(&b, "a=maxptime:%s\r\n", formatSDPDuration(cfg.MaxPTime))
++		if maxptime := nonZeroDuration(cfg.MaxPTime, remote.MaxPTime); maxptime > 0 {
++			if remote.MaxPTime > 0 && remote.MaxPTime < maxptime {
++				maxptime = remote.MaxPTime
++			}
++			fmt.Fprintf(&b, "a=maxptime:%s\r\n", formatSDPDuration(maxptime))
+ 		}
+ 		if remote.RTCPMux {
+ 			fmt.Fprintf(&b, "a=rtcp-mux\r\n")
+diff --git a/ims/voice/sdp_line.go b/ims/voice/sdp_line.go
+index b15e273..ab5f989 100644
+--- a/ims/voice/sdp_line.go
++++ b/ims/voice/sdp_line.go
+@@ -292,11 +292,11 @@ func parseRTCPAttribute(line string) (int, net.IP, error) {
+ func rtcpAnswerBandwidth(remote sdpOffer) (int, int) {
+ 	rs := rtcpSenderBandwidth
+ 	rr := rtcpReceiverBandwidth
+-	if remote.RTCPSenderBandwidth != nil && *remote.RTCPSenderBandwidth == 0 {
+-		rs = 0
++	if remote.RTCPSenderBandwidth != nil {
++		rs = *remote.RTCPSenderBandwidth
+ 	}
+-	if remote.RTCPReceiverBandwidth != nil && *remote.RTCPReceiverBandwidth == 0 {
+-		rr = 0
++	if remote.RTCPReceiverBandwidth != nil {
++		rr = *remote.RTCPReceiverBandwidth
+ 	}
+ 	return rs, rr
+ }
