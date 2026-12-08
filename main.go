@@ -288,6 +288,13 @@ func runSession(ctx context.Context, access string, st *state, br *bridge, vm *v
 		Terminal: ims.TerminalInfo{ID: imei},
 		Logger:   c.imsLog,
 		Access:   accessCfg,
+		IMS: ims.ServiceConfig{
+			// ims-go defaults to 600000s (~7 days). With an expiry that far
+			// out the SBC keeps a binding we never refresh, so a restart or an
+			// idle TCP drop leaves a zombie registration until the timer runs
+			// out. 10 minutes keeps refreshes flowing and frees stale bindings.
+			RegisterExpires: 600 * time.Second,
+		},
 	})
 	if err != nil {
 		closeAccess()
