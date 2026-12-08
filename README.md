@@ -89,11 +89,16 @@ from [damonto/sigmo](https://github.com/damonto/sigmo)'s "Qualcomm 410" data pat
 2. The endpoint resets the channel when closed, so one session keeps it open. rpmsg
    returns whole messages per `read()`; a small adapter feeds wwan-go's framing.
 3. WDA link layer **raw-IP** (DATA6 defaults to 802.3), a persistent 3GPP profile for
-   APN `ims` with **P-CSCF via PCO** (without it the modem returns no P-CSCF), the
-   P-Access-Network-Info from the serving cell.
+   APN `ims` with **dual-stack PDP (`ipv4v6`)** and **P-CSCF via PCO** (without it the
+   modem returns no P-CSCF), the P-Access-Network-Info from the serving cell.
+   wwan-go retries a dual-stack call with the family the network allows (verbose
+   reasons 6,50 / 6,51), so IPv4-only and IPv6-only IMS APNs both work; `-volte-pdn-type`
+   overrides the request (`ipv4v6` default, or `ipv4` / `ipv6`).
 4. `wwan1` (moved out of the `null` netns that OpenStick-Builder parks it in) gets the
    PDN address as a point-to-point link; sockets on it use routing table 1006. The
-   main routing table isn't touched.
+   gateway host route goes into table 1006 before the default route (the kernel
+   validates the default route's gateway against the same table). The main routing
+   table isn't touched.
 5. IPsec (sec-agree) to the P-CSCF: ims-go does ESP in userspace over a raw socket, so
    no kernel xfrm/ESP is needed. [`patches/ims-go-esp-numeric.patch`](patches/ims-go-esp-numeric.patch)
    opens it as `ip4:50`: the static build can't resolve `ip4:esp` on the stick.
@@ -139,6 +144,7 @@ The binary is a static ~18 MB build and uses ~11 MB of RAM when idle. The unit c
 | `-sip-file` | `/var/lib/dongie/ims-sip.json` | phone apps, written by dongie: `enabled`, `port`, `accounts` as `{user, ha1}` with `ha1` = hex MD5 of `user:dongie:password` (the SIP digest hash; the password itself isn't stored). Accounts are read on every request |
 | `-greeting` | `/var/lib/dongie/ims-greeting.wav` | the greeting: WAV PCM 16-bit mono 16 kHz, up to 60 s (dongie's page converts uploads/recordings) |
 | `-log-level` | `info` | `debug` also turns on ims-go's SIP traces (these contain phone numbers) |
+| `-volte-pdn-type` | `ipv4v6` | IMS PDN address family: `ipv4v6` (dual stack, falls back to the family the network allows) \| `ipv4` \| `ipv6` |
 
 ## API (unix socket only)
 

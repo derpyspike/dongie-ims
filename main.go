@@ -52,6 +52,7 @@ func main() {
 		greetWAV = flag.String("greeting", "/var/lib/dongie/ims-greeting.wav", "voicemail greeting: WAV, PCM 16-bit mono 16 kHz (dongie converts uploads)")
 		sipFile  = flag.String("sip-file", "/var/lib/dongie/ims-sip.json", "phone apps (SIP) settings, written by dongie (missing = off)")
 		modeFile = flag.String("mode-file", "/var/lib/dongie/ims-mode", "access mode chosen in dongie: vowifi | volte | volte+vowifi | vowifi+volte (missing = vowifi)")
+		voltePDN = flag.String("volte-pdn-type", defaultVoltePDNType, "VoLTE IMS PDN address family: ipv4v6 (dual stack, falls back to the family the network allows) | ipv4 | ipv6")
 		showVer  = flag.Bool("version", false, "print version")
 	)
 	flag.Parse()
@@ -153,7 +154,7 @@ func main() {
 			}
 		}(idx > 0)
 		started := time.Now()
-		err := runSession(sctx, access, st, br, vm, sp, guard, sessionConfig{qmiDev: *qmiDev, imei: *imei, profiles: &profiles, log: log, imsLog: imsLog})
+		err := runSession(sctx, access, st, br, vm, sp, guard, sessionConfig{qmiDev: *qmiDev, imei: *imei, profiles: &profiles, log: log, imsLog: imsLog, voltePDNType: *voltePDN})
 		close(done)
 		cancel()
 		if ctx.Err() != nil {
@@ -229,11 +230,12 @@ func sleepOrReload(ctx context.Context, d time.Duration, reload <-chan struct{},
 }
 
 type sessionConfig struct {
-	qmiDev   string
-	imei     string
-	profiles *ims.CarrierProfiles
-	log      *slog.Logger
-	imsLog   *slog.Logger
+	qmiDev       string
+	imei         string
+	profiles     *ims.CarrierProfiles
+	log          *slog.Logger
+	imsLog       *slog.Logger
+	voltePDNType string
 }
 
 // runSession opens the modem, registers and serves events until the client
