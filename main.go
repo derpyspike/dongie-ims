@@ -286,12 +286,17 @@ func runSession(ctx context.Context, access string, st *state, br *bridge, vm *v
 		}
 		accessCfg = ims.VoWiFi(ims.VoWiFiConfig{})
 	}
-	client, err := ims.New(reader, &ims.Config{
+	imsCfg := &ims.Config{
 		Carriers: c.profiles,
 		Terminal: ims.TerminalInfo{ID: imei},
 		Logger:   c.imsLog,
 		Access:   accessCfg,
-	})
+	}
+	if !hasCarrierProfile(c.profiles, code) {
+		c.log.Info("no carrier profile for SIM; using universal 3GPP defaults", "sim", code)
+		applyUniversalDefaults(imsCfg)
+	}
+	client, err := ims.New(reader, imsCfg)
 	if err != nil {
 		closeAccess()
 		return fmt.Errorf("IMS client: %w", err)
