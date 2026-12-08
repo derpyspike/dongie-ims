@@ -63,7 +63,7 @@ func TestDigest(t *testing.T) {
 	if digestOK(a, "INVITE", ha1) || digestOK(a, "REGISTER", md5hex("alice:dongie:other")) || digestOK(a, "REGISTER", "") {
 		t.Error("wrong response accepted")
 	}
-	s := newSIPServer(nil, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := newSIPServer(nil, "", nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if ok, _ := s.nonceState(s.nonce(time.Now())); !ok {
 		t.Error("fresh nonce refused")
 	}
@@ -338,7 +338,7 @@ func TestSIPCalls(t *testing.T) {
 	}
 	be := &fakeBackend{}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	srv := newSIPServer(be, cfgPath, log)
+	srv := newSIPServer(be, cfgPath, nil, log)
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	go srv.run(ctx)
@@ -589,5 +589,84 @@ func TestSIPCalls(t *testing.T) {
 	}
 	if n := len(srv.status().Apps); n != 0 {
 		t.Errorf("%d apps left after unregistering", n)
+	}
+}
+
+func TestSIPAllow(t *testing.T) {
+	ip := func(s string) net.IP { return net.ParseIP(s) }
+
+	// default: loopback + bridgeNets, nothing else
+	def := []struct {
+		ip   string
+		want bool
+	}{
+		{"127.0.0.1", true}, {"::1", true},
+		{"100.64.1.2", true}, {"fd7a:115c:a1e0::1", true}, {"192.168.4.10", true}, {"192.168.5.10", true},
+		{"192.168.1.50", false}, {"10.0.0.5", false}, {"8.8.8.8", false}, {"192.168.6.10", false},
+	}
+	for _, c := range def {
+		if got := sipPeerOK(ip(c.ip), nil); got != c.want {
+			t.Errorf("default: %s allowed=%v, want %v", c.ip, got, c.want)
+		}
+	}
+	if sipPeerOK(nil, nil) {
+		t.Error("nil peer allowed")
+	}
+
+	// extra CIDRs from -sip-allow
+	cli, err := parseCIDRs([]string{"192.168.1.0/24", " 10.0.0.0/24 ", ""})
+	if err != nil {
+		t.Fatalf("-sip-allow: %v", err)
+	}
+	for _, c := range []struct {
+		ip   string
+		want bool
+	}{{"192.168.1.50", true}, {"10.0.0.5", true}, {"8.8.8.8", false}, {"127.0.0.1", true}, {"192.168.5.10", true}} {
+		if got := sipPeerOK(ip(c.ip), cli); got != c.want {
+			t.Errorf("-sip-allow: %s allowed=%v, want %v", c.ip, got, c.want)
+		}
+	}
+
+	// extra CIDRs from the settings' "allow", read on every check
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "ims-sip.json")
+	writeCfg := func(c sipConfig) {
+		b, _ := json.Marshal(c)
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(sipConfig{Allow: []string{"192.168.1.0/24", "10.0.0.0/24"}})
+	srv := newSIPServer(nil, cfgPath, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for _, c := range []struct {
+		ip   string
+		want bool
+	}{{"192.168.1.50", true}, {"10.0.0.5", true}, {"8.8.8.8", false}, {"127.0.0.1", true}, {"100.64.1.2", true}} {
+		if got := srv.peerOK(ip(c.ip)); got != c.want {
+			t.Errorf("settings allow: %s allowed=%v, want %v", c.ip, got, c.want)
+		}
+	}
+
+	// bad entries in the settings are skipped, good ones still apply; the
+	// settings are re-read, so removing "allow" takes effect at once
+	writeCfg(sipConfig{Allow: []string{"not-a-cidr", "192.168.1.0/24"}})
+	if !srv.peerOK(ip("192.168.1.50")) || srv.peerOK(ip("8.8.8.8")) {
+		t.Error("settings with one bad CIDR: good one not applied")
+	}
+	writeCfg(sipConfig{})
+	if srv.peerOK(ip("192.168.1.50")) {
+		t.Error("removed allow CIDR still allowed")
+	}
+
+	// -sip-allow and "allow" add up
+	writeCfg(sipConfig{Allow: []string{"10.0.0.0/24"}})
+	both := newSIPServer(nil, cfgPath, cli, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if !both.peerOK(ip("10.0.0.5")) || !both.peerOK(ip("192.168.1.50")) {
+		t.Error("-sip-allow and settings allow not combined")
+	}
+
+	// invalid CIDR from the command line is an error
+	if _, err := parseCIDRs([]string{"192.168.1.0/24", "192.168.1.0/33"}); err == nil {
+		t.Error("bad CIDR accepted")
 	}
 }

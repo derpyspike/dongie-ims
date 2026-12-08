@@ -51,6 +51,7 @@ func main() {
 		vmFile   = flag.String("voicemail-file", "/var/lib/dongie/ims-voicemail.json", "voicemail settings, written by dongie (missing = off)")
 		greetWAV = flag.String("greeting", "/var/lib/dongie/ims-greeting.wav", "voicemail greeting: WAV, PCM 16-bit mono 16 kHz (dongie converts uploads)")
 		sipFile  = flag.String("sip-file", "/var/lib/dongie/ims-sip.json", "phone apps (SIP) settings, written by dongie (missing = off)")
+		sipAllow = flag.String("sip-allow", "", "extra CIDRs allowed to use the SIP server, comma-separated (e.g. 192.168.1.0/24,10.0.0.0/24)")
 		modeFile = flag.String("mode-file", "/var/lib/dongie/ims-mode", "access mode chosen in dongie: vowifi | volte | volte+vowifi | vowifi+volte (missing = vowifi)")
 		voltePDN = flag.String("volte-pdn-type", defaultVoltePDNType, "VoLTE IMS PDN address family: ipv4v6 (dual stack, falls back to the family the network allows) | ipv4 | ipv6")
 		showVer  = flag.Bool("version", false, "print version")
@@ -62,6 +63,11 @@ func main() {
 	}
 	if *onCall != "ring" && *onCall != "reject" {
 		fmt.Fprintln(os.Stderr, "-on-call must be ring or reject")
+		os.Exit(2)
+	}
+	sipAllowNets, err := parseCIDRs(strings.Split(*sipAllow, ","))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "-sip-allow: %v\n", err)
 		os.Exit(2)
 	}
 	lvl := parseLevel(*logLevel)
@@ -101,7 +107,7 @@ func main() {
 	}
 	reload := make(chan struct{}, 1)
 	vm := &voicemail{st: st, log: log, configPath: *vmFile, greeting: *greetWAV, flashDir: filepath.Join(*stateDir, "voicemail")}
-	sp := newSIPServer(imsBackend{st: st, br: br}, *sipFile, log)
+	sp := newSIPServer(imsBackend{st: st, br: br}, *sipFile, sipAllowNets, log)
 	go sp.run(ctx)
 	srv, err := serveAPI(*socket, *group, st, br, vm, sp, reload, log)
 	if err != nil {
