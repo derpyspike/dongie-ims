@@ -627,46 +627,46 @@ func TestSIPAllow(t *testing.T) {
 		}
 	}
 
-	// extra CIDRs from the settings' "allow", read on every check
+	// -sip-allow is fixed at startup: the settings file never adds peers
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "ims-sip.json")
-	writeCfg := func(c sipConfig) {
-		b, _ := json.Marshal(c)
-		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	b, _ := json.Marshal(sipConfig{Port: 5060, Accounts: []sipAccount{{User: "alice", HA1: md5hex("alice:dongie:pw")}}})
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	writeCfg(sipConfig{Allow: []string{"192.168.1.0/24", "10.0.0.0/24"}})
-	srv := newSIPServer(nil, cfgPath, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv := newSIPServer(nil, cfgPath, cli, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	for _, c := range []struct {
 		ip   string
 		want bool
 	}{{"192.168.1.50", true}, {"10.0.0.5", true}, {"8.8.8.8", false}, {"127.0.0.1", true}, {"100.64.1.2", true}} {
 		if got := srv.peerOK(ip(c.ip)); got != c.want {
-			t.Errorf("settings allow: %s allowed=%v, want %v", c.ip, got, c.want)
+			t.Errorf("-sip-allow: %s allowed=%v, want %v", c.ip, got, c.want)
 		}
 	}
-
-	// bad entries in the settings are skipped, good ones still apply; the
-	// settings are re-read, so removing "allow" takes effect at once
-	writeCfg(sipConfig{Allow: []string{"not-a-cidr", "192.168.1.0/24"}})
-	if !srv.peerOK(ip("192.168.1.50")) || srv.peerOK(ip("8.8.8.8")) {
-		t.Error("settings with one bad CIDR: good one not applied")
-	}
-	writeCfg(sipConfig{})
-	if srv.peerOK(ip("192.168.1.50")) {
-		t.Error("removed allow CIDR still allowed")
-	}
-
-	// -sip-allow and "allow" add up
-	writeCfg(sipConfig{Allow: []string{"10.0.0.0/24"}})
-	both := newSIPServer(nil, cfgPath, cli, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if !both.peerOK(ip("10.0.0.5")) || !both.peerOK(ip("192.168.1.50")) {
-		t.Error("-sip-allow and settings allow not combined")
+	if got := newSIPServer(nil, cfgPath, nil, srv.log).peerOK(ip("192.168.1.50")); got {
+		t.Error("peer allowed without -sip-allow")
 	}
 
 	// invalid CIDR from the command line is an error
 	if _, err := parseCIDRs([]string{"192.168.1.0/24", "192.168.1.0/33"}); err == nil {
 		t.Error("bad CIDR accepted")
+	}
+
+	// wide networks get a startup warning; narrower ones don't
+	for _, c := range []struct {
+		cidr string
+		want bool
+	}{
+		{"0.0.0.0/0", true}, {"10.0.0.0/8", true}, {"10.0.0.0/7", true},
+		{"192.168.1.0/24", false}, {"10.0.0.0/9", false},
+		{"::/0", true}, {"2001:db8::/16", true}, {"2001:db8::/17", false}, {"fd00::/8", true},
+	} {
+		_, n, err := net.ParseCIDR(c.cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := wideCIDR(n); got != c.want {
+			t.Errorf("wideCIDR(%s)=%v, want %v", c.cidr, got, c.want)
+		}
 	}
 }

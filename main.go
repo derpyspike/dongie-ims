@@ -78,6 +78,11 @@ func main() {
 	}
 	lvl := parseLevel(*logLevel)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+	for _, n := range sipAllowNets {
+		if wideCIDR(n) {
+			log.Warn("sip-allow: very wide network allowed to use SIP; SIP has no TLS and audio is plain RTP, so only trust networks you control", "cidr", n.String())
+		}
+	}
 	// ims-go is chatty at info and logs phone numbers there; keep it at warn
 	// unless we are explicitly debugging (journal lives on eMMC).
 	imsLevel := slog.LevelWarn

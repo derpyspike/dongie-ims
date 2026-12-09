@@ -5,13 +5,14 @@ package main
 // Phone apps: a small SIP registrar and call endpoint, so a softphone
 // (Linphone, Zoiper, ... or an Asterisk) can take and make the SIM's calls
 // like the browser does. Reachable only from the tailnet, the hotspot and USB
-// (bridgeNets) and from the stick itself, plus extra CIDRs from -sip-allow and
-// the settings' "allow"; plain SIP over UDP/TCP with digest login, plain RTP
-// (G.722, or G.711) on the browser calls' port range.
+// (bridgeNets) and from the stick itself, plus extra CIDRs from -sip-allow;
+// plain SIP over UDP/TCP with digest login, plain RTP (G.722, or G.711) on the
+// browser calls' port range.
 //
 // dongie writes the settings (-sip-file): on/off, port and the accounts as
 // HA1 hashes, so no password is stored. Accounts are read on every request;
-// only on/off and the port need POST /v1/sip/reload.
+// only on/off and the port need POST /v1/sip/reload. The peer allowlist is
+// fixed at startup by -sip-allow and never read from the settings.
 
 import (
 	"context"
@@ -54,7 +55,6 @@ type sipConfig struct {
 	Enabled  bool         `json:"enabled"`
 	Port     int          `json:"port"`
 	Accounts []sipAccount `json:"accounts"`
-	Allow    []string     `json:"allow"` // extra CIDRs allowed to use SIP
 }
 
 func readSIPConfig(path string) sipConfig {
@@ -93,6 +93,17 @@ func parseCIDRs(cidrs []string) ([]*net.IPNet, error) {
 		nets = append(nets, n)
 	}
 	return nets, nil
+}
+
+// wideCIDR: a prefix so broad that allowing it trusts most of the internet
+// (IPv4 /8 or wider, IPv6 /16 or wider). SIP here has no TLS and its audio is
+// plain RTP, so such a network deserves a startup warning.
+func wideCIDR(n *net.IPNet) bool {
+	ones, bits := n.Mask.Size()
+	if bits == 32 {
+		return ones <= 8
+	}
+	return ones <= 16
 }
 
 // voiceCall is the part of an ims-go call the app leg uses.
@@ -188,35 +199,10 @@ func newSIPServer(be sipBackend, configPath string, allow []*net.IPNet, log *slo
 	return &sipServer{log: log, be: be, configPath: configPath, nets: allow, secret: secret, reloadCh: make(chan struct{}, 1), fails: map[string]*authFail{}}
 }
 
-// allowNets: the extra CIDRs for SIP peers, -sip-allow plus the settings'
-// "allow". Bad entries in the settings are skipped (warned about when read).
-func (s *sipServer) allowNets(cfg sipConfig) []*net.IPNet {
-	if len(cfg.Allow) == 0 {
-		return s.nets
-	}
-	nets := make([]*net.IPNet, 0, len(s.nets)+len(cfg.Allow))
-	nets = append(nets, s.nets...)
-	for _, c := range cfg.Allow {
-		if _, n, err := net.ParseCIDR(strings.TrimSpace(c)); err == nil {
-			nets = append(nets, n)
-		}
-	}
-	return nets
-}
-
-// peerOK: the sender may talk to us (see sipPeerOK); the settings are read on
-// every call so "allow" changes need no reload.
+// peerOK: the sender may talk to us (see sipPeerOK); the extra CIDRs are the
+// ones parsed from -sip-allow at startup, so no file is read per packet.
 func (s *sipServer) peerOK(ip net.IP) bool {
-	return sipPeerOK(ip, s.allowNets(readSIPConfig(s.configPath)))
-}
-
-// warnAllow: bad CIDRs in the settings are skipped; say so when they are read.
-func (s *sipServer) warnAllow(cfg sipConfig) {
-	for _, c := range cfg.Allow {
-		if _, _, err := net.ParseCIDR(strings.TrimSpace(c)); err != nil {
-			s.log.Warn("phone apps: ignoring bad allow CIDR", "cidr", c)
-		}
-	}
+	return sipPeerOK(ip, s.nets)
 }
 
 func (s *sipServer) reload() {
@@ -230,7 +216,6 @@ func (s *sipServer) reload() {
 func (s *sipServer) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		cfg := readSIPConfig(s.configPath)
-		s.warnAllow(cfg)
 		if !cfg.Enabled {
 			select {
 			case <-ctx.Done():
@@ -323,7 +308,6 @@ func (s *sipServer) serve(ctx context.Context, cfg sipConfig) error {
 			return fmt.Errorf("listener: %w", err)
 		case <-s.reloadCh:
 			now := readSIPConfig(s.configPath)
-			s.warnAllow(now)
 			if !now.Enabled || now.Port != cfg.Port {
 				s.log.Info("phone apps: settings changed, restarting the SIP server")
 				return nil
