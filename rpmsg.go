@@ -30,13 +30,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	dataChannelBase = 5 // DATA5_CNTL -> bam-dmux ch0 (wwan0), DATA6_CNTL -> ch1 (wwan1), ...
-	volteMaxWwan    = 7 // bam-dmux exposes wwan0..wwan7
-)
+// wwanSMDChannels maps a bam-dmux channel index (wwanN) to its paired MSM8916
+// SMD QMI control channel. The SMD control channels are not contiguous:
+// DATA10_CNTL and DATA11_CNTL do not exist.
+var wwanSMDChannels = [...]string{
+	"DATA5_CNTL",  // wwan0
+	"DATA6_CNTL",  // wwan1
+	"DATA7_CNTL",  // wwan2
+	"DATA8_CNTL",  // wwan3
+	"DATA9_CNTL",  // wwan4
+	"DATA12_CNTL", // wwan5
+	"DATA13_CNTL", // wwan6
+	"DATA14_CNTL", // wwan7
+}
+
+const volteMaxWwan = len(wwanSMDChannels) - 1 // bam-dmux exposes wwan0..wwan7
 
 // smdChannelForWwan maps a bam-dmux netdev name (wwan0..wwan7) to its paired
-// MSM8916 SMD QMI control channel (DATA5_CNTL..DATA12_CNTL).
+// MSM8916 SMD QMI control channel (wwanSMDChannels).
 func smdChannelForWwan(iface string) (string, error) {
 	raw, ok := strings.CutPrefix(iface, "wwan")
 	if !ok || raw == "" {
@@ -46,7 +57,7 @@ func smdChannelForWwan(iface string) (string, error) {
 	if err != nil || n < 0 || n > volteMaxWwan {
 		return "", fmt.Errorf("unsupported VoLTE interface %q (expected wwan0..wwan%d)", iface, volteMaxWwan)
 	}
-	return fmt.Sprintf("DATA%d_CNTL", dataChannelBase+n), nil
+	return wwanSMDChannels[n], nil
 }
 
 // hasSMDChannel reports whether the modem exposes the given SMD channel.

@@ -2,8 +2,9 @@
 
 package main
 
-// VoLTE: IMS over the LTE data connection, through the modem's DATA6_CNTL QMI
-// channel (rpmsg.go) and bam-dmux channel 1 (wwan1). Verified on a UZ801 with
+// VoLTE: IMS over the LTE data connection, through a modem SMD QMI control
+// channel (DATA5_CNTL..DATA14_CNTL, rpmsg.go) and its paired bam-dmux netdev
+// (wwanN; wwan1..wwan7 are scanned by default). Verified on a UZ801 with
 // Orange ES (2026-11-26): registration in ~1 s, incoming call with AMR-WB.
 
 import (
@@ -207,7 +208,7 @@ func selectVoLTEChannel(ctx context.Context, requested string, p volteProbe, log
 	var skipped []string
 	for n := 1; n <= volteMaxWwan; n++ {
 		iface := fmt.Sprintf("wwan%d", n)
-		ch := fmt.Sprintf("DATA%d_CNTL", dataChannelBase+n)
+		ch := wwanSMDChannels[n]
 		if !p.hasChannel(ch) {
 			continue
 		}
@@ -231,7 +232,7 @@ func selectVoLTEChannel(ctx context.Context, requested string, p volteProbe, log
 	if len(skipped) > 0 {
 		return "", "", fmt.Errorf("no free VoLTE wwan interface found (tried: %s)", strings.Join(skipped, ", "))
 	}
-	return "", "", errors.New("no VoLTE SMD control channels (DATA6_CNTL..DATA12_CNTL) found on the modem")
+	return "", "", errors.New("no VoLTE SMD control channels (DATA6_CNTL..DATA9_CNTL, DATA12_CNTL..DATA14_CNTL) found on the modem")
 }
 
 // ipArgs builds an ip(8) command line, adding "-6" for the IPv6 family. The

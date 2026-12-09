@@ -157,7 +157,11 @@ func TestSMDChannelForWwan(t *testing.T) {
 		"wwan0": "DATA5_CNTL",
 		"wwan1": "DATA6_CNTL",
 		"wwan2": "DATA7_CNTL",
-		"wwan7": "DATA12_CNTL",
+		"wwan3": "DATA8_CNTL",
+		"wwan4": "DATA9_CNTL",
+		"wwan5": "DATA12_CNTL",
+		"wwan6": "DATA13_CNTL",
+		"wwan7": "DATA14_CNTL",
 	} {
 		got, err := smdChannelForWwan(in)
 		if err != nil || got != want {
@@ -216,6 +220,23 @@ func TestSelectVoLTEChannel(t *testing.T) {
 		}, nil)
 		if err != nil || iface != "wwan2" || ch != "DATA7_CNTL" {
 			t.Fatalf("got (%q, %q, %v), want (wwan2, DATA7_CNTL, nil)", iface, ch, err)
+		}
+	})
+
+	t.Run("skips_busy_wwan1_to_wwan4_picks_wwan5", func(t *testing.T) {
+		iface, ch, err := selectVoLTEChannel(ctx, "", volteProbe{
+			hasChannel: allChannels,
+			ensure:     noErrEnsure,
+			busyReason: func(_ context.Context, name string) string {
+				switch name {
+				case "wwan1", "wwan2", "wwan3", "wwan4":
+					return "has address 100.72.0.5"
+				}
+				return ""
+			},
+		}, nil)
+		if err != nil || iface != "wwan5" || ch != "DATA12_CNTL" {
+			t.Fatalf("got (%q, %q, %v), want (wwan5, DATA12_CNTL, nil)", iface, ch, err)
 		}
 	})
 
