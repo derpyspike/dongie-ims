@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os/exec"
 	"strconv"
@@ -106,16 +107,131 @@ func accessNetworkInfo(ctx context.Context, qmiDev string) (string, error) {
 	return lte.NormalizeAccessNetworkInfo(fmt.Sprintf("3GPP-E-UTRAN-%s;utran-cell-id-3gpp=%s%04X%07X", duplex, op, tac, cell))
 }
 
-// ensureIface brings wwan1 into the main network namespace if the image
-// parked it in the "null" one.
-func ensureIface(ctx context.Context) error {
-	if _, err := run(ctx, "ip", "link", "show", volteIface); err == nil {
+// ensureIface brings iface into the main network namespace if the image
+// parked it in the "null" one (OpenStick-Builder).
+func ensureIface(ctx context.Context, iface string) error {
+	if _, err := run(ctx, "ip", "link", "show", iface); err == nil {
 		return nil
 	}
-	if out, err := run(ctx, "ip", "netns", "exec", volteNetns, "ip", "link", "set", volteIface, "netns", "1"); err != nil {
-		return fmt.Errorf("%s not found (also not in netns %s): %s", volteIface, volteNetns, out)
+	if out, err := run(ctx, "ip", "netns", "exec", volteNetns, "ip", "link", "set", iface, "netns", "1"); err != nil {
+		return fmt.Errorf("%s not found (also not in netns %s): %s", iface, volteNetns, out)
 	}
 	return nil
+}
+
+// isOwnedByVolte reports whether policy routing table volteTable already has an
+// oif rule for iface (left behind by a previous dongie-ims session).
+func isOwnedByVolte(ctx context.Context, iface string) bool {
+	wantOif := "oif " + iface
+	wantTbl := "lookup " + volteTable
+	for _, isV6 := range []bool{false, true} {
+		out, err := run(ctx, ipArgs(isV6, "rule", "show")...)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, wantOif) && strings.Contains(line, wantTbl) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasGlobalAddr returns the first global unicast IP assigned to addrs, or "".
+func hasGlobalAddr(addrs []net.Addr) string {
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && ip.IsGlobalUnicast() {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+// ifaceBusyReason returns a non-empty explanation when iface carries a live
+// non-IMS address or default route so VoLTE will never flush the system uplink.
+func ifaceBusyReason(ctx context.Context, iface string) string {
+	if isOwnedByVolte(ctx, iface) {
+		return ""
+	}
+	for _, isV6 := range []bool{false, true} {
+		if out, err := run(ctx, ipArgs(isV6, "route", "show", "default", "dev", iface)...); err == nil && strings.TrimSpace(out) != "" {
+			return "carries default route"
+		}
+	}
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return ""
+	}
+	if addrs, err := ifi.Addrs(); err == nil {
+		if ip := hasGlobalAddr(addrs); ip != "" {
+			return "has address " + ip
+		}
+	}
+	return ""
+}
+
+type volteProbe struct {
+	hasChannel func(channel string) bool
+	ensure     func(ctx context.Context, iface string) error
+	busyReason func(ctx context.Context, iface string) string
+}
+
+// selectVoLTEChannel picks the bam-dmux netdev and paired SMD QMI control
+// channel for VoLTE. When requested is empty, it scans wwan1..wwan7 and picks
+// the first free channel whose interface is not carrying another uplink.
+func selectVoLTEChannel(ctx context.Context, requested string, p volteProbe, log *slog.Logger) (string, string, error) {
+	if requested != "" {
+		ch, err := smdChannelForWwan(requested)
+		if err != nil {
+			return "", "", err
+		}
+		if !p.hasChannel(ch) {
+			return "", "", fmt.Errorf("VoLTE interface %s requires SMD channel %s, which is not present", requested, ch)
+		}
+		if err := p.ensure(ctx, requested); err != nil {
+			return "", "", err
+		}
+		if reason := p.busyReason(ctx, requested); reason != "" {
+			return "", "", fmt.Errorf("refusing to use VoLTE interface %s: %s", requested, reason)
+		}
+		return requested, ch, nil
+	}
+	var skipped []string
+	for n := 1; n <= volteMaxWwan; n++ {
+		iface := fmt.Sprintf("wwan%d", n)
+		ch := fmt.Sprintf("DATA%d_CNTL", dataChannelBase+n)
+		if !p.hasChannel(ch) {
+			continue
+		}
+		if reason := p.busyReason(ctx, iface); reason != "" {
+			if log != nil {
+				log.Info("skipping busy VoLTE interface", "iface", iface, "smd", ch, "reason", reason)
+			}
+			skipped = append(skipped, fmt.Sprintf("%s (%s)", iface, reason))
+			continue
+		}
+		if err := p.ensure(ctx, iface); err != nil {
+			skipped = append(skipped, fmt.Sprintf("%s (%v)", iface, err))
+			continue
+		}
+		if reason := p.busyReason(ctx, iface); reason != "" {
+			skipped = append(skipped, fmt.Sprintf("%s (%s)", iface, reason))
+			continue
+		}
+		return iface, ch, nil
+	}
+	if len(skipped) > 0 {
+		return "", "", fmt.Errorf("no free VoLTE wwan interface found (tried: %s)", strings.Join(skipped, ", "))
+	}
+	return "", "", errors.New("no VoLTE SMD control channels (DATA6_CNTL..DATA12_CNTL) found on the modem")
 }
 
 // ipArgs builds an ip(8) command line, adding "-6" for the IPv6 family. The
@@ -129,12 +245,15 @@ func ipArgs(isV6 bool, args ...string) []string {
 	return append(cmd, args...)
 }
 
-// replaceCmds builds the ip(8) commands that put the IMS PDN address on wwan1
+// replaceCmds builds the ip(8) commands that put the IMS PDN address on iface
 // as a point-to-point link to the WDS gateway (raw-IP: no ARP) and route
-// sockets bound to wwan1, or using its address, through their own table. The
+// sockets bound to iface, or using its address, through their own table. The
 // main routing table is not touched. IPv4 is preferred when the PDN has both
 // families; IPv6 is used when it is the only one.
-func replaceCmds(info ims.PDNNetworkInfo) ([][]string, net.IP, error) {
+func replaceCmds(iface string, info ims.PDNNetworkInfo) ([][]string, net.IP, error) {
+	if iface == "" {
+		iface = volteIface
+	}
 	local, gw, isV6 := info.LocalIPv4, info.IPv4Gateway, false
 	if local == nil || gw == nil {
 		local, gw, isV6 = info.LocalIPv6, info.IPv6Gateway, true
@@ -143,14 +262,14 @@ func replaceCmds(info ims.PDNNetworkInfo) ([][]string, net.IP, error) {
 		return nil, nil, errors.New("IMS PDN without IPv4 or IPv6 address and gateway")
 	}
 	cmds := [][]string{
-		{"ip", "link", "set", volteIface, "up"},
-		ipArgs(isV6, "addr", "add", local.String(), "peer", gw.String(), "dev", volteIface),
+		{"ip", "link", "set", iface, "up"},
+		ipArgs(isV6, "addr", "add", local.String(), "peer", gw.String(), "dev", iface),
 		// The kernel validates a default route's gateway against the same
 		// routing table, so the host route to the gateway must exist in table
 		// 1006 first (an IPv6 default route otherwise fails with EHOSTUNREACH).
-		ipArgs(isV6, "route", "replace", gw.String(), "dev", volteIface, "table", volteTable),
-		ipArgs(isV6, "route", "replace", "default", "via", gw.String(), "dev", volteIface, "table", volteTable),
-		ipArgs(isV6, "rule", "add", "oif", volteIface, "lookup", volteTable, "priority", volteTable),
+		ipArgs(isV6, "route", "replace", gw.String(), "dev", iface, "table", volteTable),
+		ipArgs(isV6, "route", "replace", "default", "via", gw.String(), "dev", iface, "table", volteTable),
+		ipArgs(isV6, "rule", "add", "oif", iface, "lookup", volteTable, "priority", volteTable),
 		ipArgs(isV6, "rule", "add", "from", local.String(), "lookup", volteTable, "priority", volteTable),
 	}
 	return cmds, local, nil
@@ -158,8 +277,11 @@ func replaceCmds(info ims.PDNNetworkInfo) ([][]string, net.IP, error) {
 
 // cleanupCmds builds the ip(8) commands that undo replaceCmds: delete the
 // IPv4 and IPv6 policy rules for table 1006, flush its routes in both
-// families and drop every address on wwan1. Errors are ignored by the caller.
-func cleanupCmds() [][]string {
+// families and drop every address on iface. Errors are ignored by the caller.
+func cleanupCmds(iface string) [][]string {
+	if iface == "" {
+		iface = volteIface
+	}
 	var cmds [][]string
 	for _, isV6 := range []bool{false, true} {
 		// Two rules per family (oif and from); extra deletes fail harmlessly.
@@ -168,16 +290,25 @@ func cleanupCmds() [][]string {
 		}
 		cmds = append(cmds, ipArgs(isV6, "route", "flush", "table", volteTable))
 	}
-	return append(cmds, []string{"ip", "addr", "flush", "dev", volteIface})
+	return append(cmds, []string{"ip", "addr", "flush", "dev", iface})
 }
 
 type p2pNetwork struct {
-	st *state
+	iface string
+	st    *state
+}
+
+func (n p2pNetwork) ifaceName() string {
+	if n.iface == "" {
+		return volteIface
+	}
+	return n.iface
 }
 
 func (n p2pNetwork) Replace(ctx context.Context, info ims.PDNNetworkInfo) (string, error) {
+	iface := n.ifaceName()
 	n.cleanup()
-	cmds, local, err := replaceCmds(info)
+	cmds, local, err := replaceCmds(iface, info)
 	if err != nil {
 		return "", err
 	}
@@ -193,19 +324,19 @@ func (n p2pNetwork) Replace(ctx context.Context, info ims.PDNNetworkInfo) (strin
 		}
 		n.st.setPDN(local.String(), pc)
 	}
-	return volteIface, nil
+	return iface, nil
 }
 
-func (p2pNetwork) cleanup() {
+func (n p2pNetwork) cleanup() {
 	ctx := context.Background()
-	for _, c := range cleanupCmds() {
+	for _, c := range cleanupCmds(n.ifaceName()) {
 		_, _ = run(ctx, c...)
 	}
 }
 
 func (n p2pNetwork) Close() error {
 	n.cleanup()
-	_, _ = run(context.Background(), "ip", "link", "set", volteIface, "down")
+	_, _ = run(context.Background(), "ip", "link", "set", n.ifaceName(), "down")
 	return nil
 }
 
@@ -254,12 +385,18 @@ func openVoLTE(ctx context.Context, st *state, c sessionConfig) (simcard.Reader,
 	if err != nil {
 		return fail(err)
 	}
-	if err := ensureIface(ctx); err != nil {
+	iface, channel, err := selectVoLTEChannel(ctx, c.volteIface, volteProbe{
+		hasChannel: hasSMDChannel,
+		ensure:     ensureIface,
+		busyReason: ifaceBusyReason,
+	}, c.log)
+	if err != nil {
 		return fail(err)
 	}
-	dev, err := data6Endpoint()
+	c.log.Info("selected VoLTE channel", "iface", iface, "smd", channel)
+	dev, err := rpmsgEndpoint(channel)
 	if err != nil {
-		return fail(fmt.Errorf("DATA6 QMI channel: %w", err))
+		return fail(fmt.Errorf("%s QMI channel: %w", channel, err))
 	}
 	conn, err := cdcwdm.Open(dev)
 	if err != nil {
@@ -272,7 +409,7 @@ func openVoLTE(ctx context.Context, st *state, c sessionConfig) (simcard.Reader,
 	}
 	if err := qc.SetWDALinkLayerProtocol(ctx, qcom.WDALinkLayerRawIP); err != nil {
 		_ = qc.Close()
-		return fail(fmt.Errorf("raw-IP on DATA6: %w", err))
+		return fail(fmt.Errorf("raw-IP on %s: %w", channel, err))
 	}
 	// persistent modem profile for the IMS APN; the P-CSCF comes via PCO only
 	// when the profile asks for it
@@ -289,12 +426,13 @@ func openVoLTE(ctx context.Context, st *state, c sessionConfig) (simcard.Reader,
 	if err := qc.WDSModifyProfile(ctx, qcom.WDSProfileID{Type: qcom.WDSProfileType3GPP, Index: idx}, true); err != nil {
 		c.log.Warn("IMS profile: P-CSCF via PCO not set", "err", err)
 	}
-	client, err := ims.NewQCOMClient(qc, ims.QCOMClientConfig{Network: p2pNetwork{st: st}})
+	netDev := p2pNetwork{iface: iface, st: st}
+	client, err := ims.NewQCOMClient(qc, ims.QCOMClientConfig{Network: netDev})
 	if err != nil {
 		_ = qc.Close()
 		return fail(fmt.Errorf("IMS QCOM client: %w", err))
 	}
 	reader := lenientQCOMClient{client}
 	access := ims.VoLTE(lte.Config{APN: volteAPN, PDNType: pdnType, ProfileIndex: idx, AccessNetworkInfo: pani})
-	return reader, access, func() { _ = reader.Close(); p2pNetwork{}.Close() }, nil
+	return reader, access, func() { _ = reader.Close(); netDev.Close() }, nil
 }

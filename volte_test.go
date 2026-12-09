@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"reflect"
 	"strings"
@@ -45,7 +46,7 @@ func indexOf(t *testing.T, cmds [][]string, want []string) int {
 
 func TestReplaceCmdsIPv4(t *testing.T) {
 	gw := "10.64.0.1"
-	cmds, local, err := replaceCmds(ims.PDNNetworkInfo{
+	cmds, local, err := replaceCmds(volteIface, ims.PDNNetworkInfo{
 		LocalIPv4:   mustIP(t, "10.64.0.7"),
 		IPv4Gateway: mustIP(t, gw),
 	})
@@ -79,7 +80,7 @@ func TestReplaceCmdsIPv4(t *testing.T) {
 
 func TestReplaceCmdsIPv6(t *testing.T) {
 	gw := "fd00:64::1"
-	cmds, local, err := replaceCmds(ims.PDNNetworkInfo{
+	cmds, local, err := replaceCmds(volteIface, ims.PDNNetworkInfo{
 		LocalIPv6:   mustIP(t, "fd00:64::7"),
 		IPv6Gateway: mustIP(t, gw),
 	})
@@ -110,7 +111,7 @@ func TestReplaceCmdsIPv6(t *testing.T) {
 }
 
 func TestReplaceCmdsDualStackPrefersIPv4(t *testing.T) {
-	cmds, local, err := replaceCmds(ims.PDNNetworkInfo{
+	cmds, local, err := replaceCmds(volteIface, ims.PDNNetworkInfo{
 		LocalIPv4:   mustIP(t, "10.64.0.7"),
 		IPv4Gateway: mustIP(t, "10.64.0.1"),
 		LocalIPv6:   mustIP(t, "fd00:64::7"),
@@ -126,16 +127,16 @@ func TestReplaceCmdsDualStackPrefersIPv4(t *testing.T) {
 }
 
 func TestReplaceCmdsNoAddress(t *testing.T) {
-	if _, _, err := replaceCmds(ims.PDNNetworkInfo{}); err == nil {
+	if _, _, err := replaceCmds(volteIface, ims.PDNNetworkInfo{}); err == nil {
 		t.Fatal("expected error for a PDN without address and gateway")
 	}
-	if _, _, err := replaceCmds(ims.PDNNetworkInfo{LocalIPv6: mustIP(t, "fd00:64::7")}); err == nil {
+	if _, _, err := replaceCmds(volteIface, ims.PDNNetworkInfo{LocalIPv6: mustIP(t, "fd00:64::7")}); err == nil {
 		t.Fatal("expected error for a PDN without gateway")
 	}
 }
 
 func TestCleanupCmds(t *testing.T) {
-	cmds := cleanupCmds()
+	cmds := cleanupCmds(volteIface)
 	assertNoEmptyArgs(t, cmds)
 	for _, isV6 := range []bool{false, true} {
 		for range 4 {
@@ -149,6 +150,107 @@ func TestCleanupCmds(t *testing.T) {
 			t.Fatalf("repeated -6: %q", c)
 		}
 	}
+}
+
+func TestSMDChannelForWwan(t *testing.T) {
+	for in, want := range map[string]string{
+		"wwan0": "DATA5_CNTL",
+		"wwan1": "DATA6_CNTL",
+		"wwan2": "DATA7_CNTL",
+		"wwan7": "DATA12_CNTL",
+	} {
+		got, err := smdChannelForWwan(in)
+		if err != nil || got != want {
+			t.Fatalf("%q: got %q, %v (want %q)", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "eth0", "wwan", "wwan8", "wwan-1", "qmimux1"} {
+		if _, err := smdChannelForWwan(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestHasGlobalAddr(t *testing.T) {
+	ll := &net.IPNet{IP: mustIP(t, "fe80::1"), Mask: net.CIDRMask(64, 128)}
+	lo := &net.IPNet{IP: mustIP(t, "127.0.0.1"), Mask: net.CIDRMask(8, 32)}
+	if got := hasGlobalAddr([]net.Addr{ll, lo}); got != "" {
+		t.Fatalf("link-local/loopback should not count as global: got %q", got)
+	}
+	v4 := &net.IPNet{IP: mustIP(t, "100.72.1.2"), Mask: net.CIDRMask(27, 32)}
+	if got := hasGlobalAddr([]net.Addr{ll, v4}); got != "100.72.1.2" {
+		t.Fatalf("got %q, want 100.72.1.2", got)
+	}
+	v6 := &net.IPNet{IP: mustIP(t, "2a0c:5a85::1"), Mask: net.CIDRMask(64, 128)}
+	if got := hasGlobalAddr([]net.Addr{ll, v6}); got != "2a0c:5a85::1" {
+		t.Fatalf("got %q, want 2a0c:5a85::1", got)
+	}
+}
+
+func TestSelectVoLTEChannel(t *testing.T) {
+	ctx := context.Background()
+	allChannels := func(string) bool { return true }
+	noErrEnsure := func(context.Context, string) error { return nil }
+
+	t.Run("prefers_wwan1_when_free", func(t *testing.T) {
+		iface, ch, err := selectVoLTEChannel(ctx, "", volteProbe{
+			hasChannel: allChannels,
+			ensure:     noErrEnsure,
+			busyReason: func(context.Context, string) string { return "" },
+		}, nil)
+		if err != nil || iface != "wwan1" || ch != "DATA6_CNTL" {
+			t.Fatalf("got (%q, %q, %v), want (wwan1, DATA6_CNTL, nil)", iface, ch, err)
+		}
+	})
+
+	t.Run("skips_busy_wwan1_picks_wwan2", func(t *testing.T) {
+		iface, ch, err := selectVoLTEChannel(ctx, "", volteProbe{
+			hasChannel: allChannels,
+			ensure:     noErrEnsure,
+			busyReason: func(_ context.Context, name string) string {
+				if name == "wwan1" {
+					return "has address 100.72.0.5"
+				}
+				return ""
+			},
+		}, nil)
+		if err != nil || iface != "wwan2" || ch != "DATA7_CNTL" {
+			t.Fatalf("got (%q, %q, %v), want (wwan2, DATA7_CNTL, nil)", iface, ch, err)
+		}
+	})
+
+	t.Run("refuses_explicit_busy_iface", func(t *testing.T) {
+		_, _, err := selectVoLTEChannel(ctx, "wwan1", volteProbe{
+			hasChannel: allChannels,
+			ensure:     noErrEnsure,
+			busyReason: func(context.Context, string) string { return "carries default route" },
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "refusing to use VoLTE interface wwan1") {
+			t.Fatalf("expected refusal error, got %v", err)
+		}
+	})
+
+	t.Run("explicit_free_wwan2", func(t *testing.T) {
+		iface, ch, err := selectVoLTEChannel(ctx, "wwan2", volteProbe{
+			hasChannel: allChannels,
+			ensure:     noErrEnsure,
+			busyReason: func(context.Context, string) string { return "" },
+		}, nil)
+		if err != nil || iface != "wwan2" || ch != "DATA7_CNTL" {
+			t.Fatalf("got (%q, %q, %v), want (wwan2, DATA7_CNTL, nil)", iface, ch, err)
+		}
+	})
+
+	t.Run("all_busy_fails_clearly", func(t *testing.T) {
+		_, _, err := selectVoLTEChannel(ctx, "", volteProbe{
+			hasChannel: allChannels,
+			ensure:     noErrEnsure,
+			busyReason: func(context.Context, string) string { return "has address 10.0.0.1" },
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "no free VoLTE wwan interface") {
+			t.Fatalf("expected no-free error, got %v", err)
+		}
+	})
 }
 
 func TestIPArgs(t *testing.T) {
