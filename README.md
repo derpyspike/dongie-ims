@@ -91,7 +91,10 @@ The approach is from [damonto/sigmo](https://github.com/damonto/sigmo)'s "Qualco
    (`RPMSG_CREATE_EPT_IOCTL` on the modem edge's `/dev/rpmsg_ctrlN` → `/dev/rpmsgN`).
    The mainline kernel has no QMI device for it. ModemManager must ignore it:
    [`deploy/78-mm-ignore-rpmsg-ept.rules`](deploy/78-mm-ignore-rpmsg-ept.rules),
-   otherwise it makes the channel its primary port and LTE data stops.
+   otherwise it makes the channel its primary port and LTE data stops. Even with the
+   rule, ModemManager probes the modem again when the endpoint first appears (once per
+   channel and boot): the internet drops for about 10 s. dongie-ims waits until the
+   modem is back on LTE before it opens the IMS PDN.
 2. The endpoint resets the channel when closed, so one session keeps it open. rpmsg
    returns whole messages per `read()`; a small adapter feeds wwan-go's framing.
 3. WDA link layer **raw-IP** (the SMD data channels default to 802.3), a persistent
@@ -104,7 +107,8 @@ The approach is from [damonto/sigmo](https://github.com/damonto/sigmo)'s "Qualco
    in) gets the PDN address as a point-to-point link; sockets on it use routing table
    1006. The gateway host route goes into table 1006 before the default route (the
    kernel validates the default route's gateway against the same table). The main
-   routing table isn't touched.
+   routing table isn't touched. While registered, dongie-ims checks the interface
+   every 5 s; if something took it down or removed its address, the session is rebuilt.
 5. IPsec (sec-agree) to the P-CSCF: ims-go does ESP in userspace over a raw socket, so
    no kernel xfrm/ESP is needed. [`patches/ims-go-esp-numeric.patch`](patches/ims-go-esp-numeric.patch)
    opens it as `ip4:50`: the static build can't resolve `ip4:esp` on the stick.

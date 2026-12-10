@@ -110,33 +110,35 @@ func modemCtrl(channel string) (string, error) {
 }
 
 // rpmsgEndpoint returns the /dev/rpmsgN for channel, creating it if needed.
-func rpmsgEndpoint(channel string) (string, error) {
+// created tells the caller that the device node is new: ModemManager reacts
+// to a new node on the modem (see waitModemSettled).
+func rpmsgEndpoint(channel string) (dev string, created bool, err error) {
 	if dev := existingEndpoint(channel); dev != "" {
-		return dev, nil
+		return dev, false, nil
 	}
 	ctrl, err := modemCtrl(channel)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	fd, err := unix.Open(ctrl, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", fmt.Errorf("opening %s: %w", ctrl, err)
+		return "", false, fmt.Errorf("opening %s: %w", ctrl, err)
 	}
 	defer unix.Close(fd)
 	info := rpmsgEndpointInfo{Src: 0xffffffff, Dst: 0xffffffff}
 	copy(info.Name[:], channel)
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), rpmsgCreateEptIoctl, uintptr(unsafe.Pointer(&info))); errno != 0 {
-		return "", fmt.Errorf("creating %s endpoint on %s: %w", channel, ctrl, errno)
+		return "", false, fmt.Errorf("creating %s endpoint on %s: %w", channel, ctrl, errno)
 	}
 	for i := 0; i < 50; i++ {
 		if dev := existingEndpoint(channel); dev != "" {
 			if _, err := os.Stat(dev); err == nil {
-				return dev, nil
+				return dev, true, nil
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return "", errors.New("endpoint created but its device node never appeared")
+	return "", false, errors.New("endpoint created but its device node never appeared")
 }
 
 // rpmsgConn adapts an rpmsg endpoint to wwan-go's QMI framing: rpmsg returns

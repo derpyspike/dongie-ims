@@ -3,10 +3,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	ims "github.com/damonto/ims-go"
 )
@@ -296,5 +298,47 @@ func TestVoltePDNType(t *testing.T) {
 	}
 	if _, err := voltePDNType("ipv5"); err == nil {
 		t.Fatal("expected error for unknown PDN type")
+	}
+}
+
+func TestLinkLost(t *testing.T) {
+	addr := []net.Addr{&net.IPNet{IP: net.ParseIP("10.64.0.7"), Mask: net.CIDRMask(32, 32)}}
+	ll := []net.Addr{&net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)}}
+	up := net.FlagUp | net.FlagPointToPoint
+	if r := linkLost(up, addr); r != "" {
+		t.Errorf("up with the PDN address: %q", r)
+	}
+	if r := linkLost(net.FlagPointToPoint, addr); r != "interface is down" {
+		t.Errorf("down (address still there, as after ModemManager's re-probe): %q", r)
+	}
+	if r := linkLost(up, ll); r != "interface lost its address" {
+		t.Errorf("up with only a link-local address: %q", r)
+	}
+	if r := linkLost(up, nil); r != "interface lost its address" {
+		t.Errorf("up without addresses: %q", r)
+	}
+}
+
+func TestWaitModemSettled(t *testing.T) {
+	ctx := context.Background()
+	calls := 0
+	ready := func(context.Context) error {
+		calls++
+		if calls < 3 {
+			return errors.New("modem is \"\", not on LTE")
+		}
+		return nil
+	}
+	if err := waitModemSettled(ctx, time.Millisecond, time.Millisecond, time.Second, ready); err != nil || calls != 3 {
+		t.Errorf("modem back on the third look: err %v, %d looks", err, calls)
+	}
+	never := func(context.Context) error { return errors.New("gone") }
+	if err := waitModemSettled(ctx, time.Millisecond, time.Millisecond, 10*time.Millisecond, never); err == nil {
+		t.Error("a modem that never comes back must be an error")
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := waitModemSettled(cctx, time.Hour, time.Hour, time.Hour, never); err == nil {
+		t.Error("a cancelled wait must return")
 	}
 }

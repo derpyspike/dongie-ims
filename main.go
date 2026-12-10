@@ -229,6 +229,9 @@ func main() {
 	log.Info("dongie-ims stopped")
 }
 
+// linkCheckEvery: how often a VoLTE session looks at its interface.
+const linkCheckEvery = 5 * time.Second
+
 // primaryRetry: while on the fallback access, how often to try the primary
 // again (skipped while a call is up).
 const primaryRetry = 15 * time.Minute
@@ -293,13 +296,15 @@ func runSession(ctx context.Context, access string, st *state, br *bridge, vm *v
 		reader      simcard.Reader
 		accessCfg   ims.AccessConfig
 		closeAccess func()
+		linkLost    func() string // VoLTE only
 	)
 	switch access {
 	case accessVoLTE:
-		reader, accessCfg, closeAccess, err = openVoLTE(ctx, st, c)
+		va, err := openVoLTE(ctx, st, c)
 		if err != nil {
 			return fmt.Errorf("VoLTE: %w", err)
 		}
+		reader, accessCfg, closeAccess, linkLost = va.reader, va.config, va.close, va.linkLost
 	default:
 		reader, closeAccess, err = openVoWiFi(ctx, c)
 		if err != nil {
@@ -363,10 +368,26 @@ func runSession(ctx context.Context, access string, st *state, br *bridge, vm *v
 	unregSince := time.Time{}
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
+	// VoLTE: the IMS interface can be taken down under a registered session,
+	// and ims-go keeps saying "registered". Two checks in a row must fail, so
+	// the moment ims-go itself re-does the addresses doesn't count.
+	var linkTick <-chan time.Time
+	if linkLost != nil {
+		t := time.NewTicker(linkCheckEvery)
+		defer t.Stop()
+		linkTick = t.C
+	}
+	lostBefore := false
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-linkTick:
+			reason := linkLost()
+			if reason != "" && lostBefore {
+				return fmt.Errorf("VoLTE %s, restarting session", reason)
+			}
+			lostBefore = reason != ""
 		case s, ok := <-events.State:
 			if !ok {
 				return errors.New("event stream closed")

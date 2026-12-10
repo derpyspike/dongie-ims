@@ -71,6 +71,68 @@ func lteReady(ctx context.Context) error {
 	return nil
 }
 
+// waitModemSettled waits out ModemManager's reaction to a new rpmsg device
+// node on the modem. Even with the ignore rule (deploy/78-mm-ignore-rpmsg-ept.rules)
+// ModemManager probes the modem again: a few seconds after the node appears it
+// drops its modem object, which takes the modem's network interfaces down
+// (also the one the IMS PDN was just put on) and reconnects the internet a
+// little later. So: give it time to start, then wait until the modem is back
+// on LTE. Happens once per channel and boot; the node stays afterwards.
+func waitModemSettled(ctx context.Context, start, poll, limit time.Duration, ready func(context.Context) error) error {
+	sleep := func(d time.Duration) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(d):
+			return nil
+		}
+	}
+	if err := sleep(start); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(limit)
+	for {
+		err := ready(ctx)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("modem did not come back after the new QMI channel: %w", err)
+		}
+		if err := sleep(poll); err != nil {
+			return err
+		}
+	}
+}
+
+// linkLost explains why an interface with these flags and addresses can't
+// carry the IMS PDN any more ("" = it can).
+func linkLost(flags net.Flags, addrs []net.Addr) string {
+	if flags&net.FlagUp == 0 {
+		return "interface is down"
+	}
+	if hasGlobalAddr(addrs) == "" {
+		return "interface lost its address"
+	}
+	return ""
+}
+
+// volteLinkLost checks the IMS interface (see linkLost). Something else on
+// the system can take it down under a registered session (ModemManager does
+// when it probes the modem again); ims-go doesn't notice, and calls would
+// have no route.
+func volteLinkLost(iface string) string {
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return "interface is gone"
+	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return ""
+	}
+	return linkLost(ifi.Flags, addrs)
+}
+
 // qmiValue returns the value of `label: 'value'` in qmicli output.
 func qmiValue(out, label string) string {
 	for _, line := range strings.Split(out, "\n") {
@@ -369,15 +431,23 @@ func voltePDNType(pdnType string) (string, error) {
 	}
 }
 
-// openVoLTE prepares DATA6 and returns the SIM/PDN reader and the access
-// config for ims-go. close releases the QMI channel (which also drops the PDN).
-func openVoLTE(ctx context.Context, st *state, c sessionConfig) (simcard.Reader, ims.AccessConfig, func(), error) {
+// volteAccess is what openVoLTE hands to the session.
+type volteAccess struct {
+	reader   simcard.Reader
+	config   ims.AccessConfig
+	close    func()        // releases the QMI channel (which also drops the PDN)
+	linkLost func() string // why the IMS interface can't carry traffic ("" = fine)
+}
+
+// openVoLTE prepares the modem channel and the interface and returns the
+// SIM/PDN reader and the access config for ims-go.
+func openVoLTE(ctx context.Context, st *state, c sessionConfig) (volteAccess, error) {
 	pdnType, err := voltePDNType(c.voltePDNType)
 	if err != nil {
-		return nil, ims.AccessConfig{}, nil, err
+		return volteAccess{}, err
 	}
-	fail := func(err error) (simcard.Reader, ims.AccessConfig, func(), error) {
-		return nil, ims.AccessConfig{}, nil, err
+	fail := func(err error) (volteAccess, error) {
+		return volteAccess{}, err
 	}
 	if err := lteReady(ctx); err != nil {
 		return fail(err)
@@ -395,9 +465,17 @@ func openVoLTE(ctx context.Context, st *state, c sessionConfig) (simcard.Reader,
 		return fail(err)
 	}
 	c.log.Info("selected VoLTE channel", "iface", iface, "smd", channel)
-	dev, err := rpmsgEndpoint(channel)
+	dev, created, err := rpmsgEndpoint(channel)
 	if err != nil {
 		return fail(fmt.Errorf("%s QMI channel: %w", channel, err))
+	}
+	if created {
+		c.log.Info("new QMI channel on the modem, waiting for ModemManager to settle", "smd", channel, "dev", dev)
+		t := time.Now()
+		if err := waitModemSettled(ctx, 8*time.Second, 2*time.Second, 90*time.Second, lteReady); err != nil {
+			return fail(err)
+		}
+		c.log.Info("modem is back on LTE", "after", time.Since(t).Round(time.Second))
 	}
 	conn, err := cdcwdm.Open(dev)
 	if err != nil {
@@ -435,5 +513,10 @@ func openVoLTE(ctx context.Context, st *state, c sessionConfig) (simcard.Reader,
 	}
 	reader := lenientQCOMClient{client}
 	access := ims.VoLTE(lte.Config{APN: volteAPN, PDNType: pdnType, ProfileIndex: idx, AccessNetworkInfo: pani})
-	return reader, access, func() { _ = reader.Close(); netDev.Close() }, nil
+	return volteAccess{
+		reader:   reader,
+		config:   access,
+		close:    func() { _ = reader.Close(); netDev.Close() },
+		linkLost: func() string { return volteLinkLost(iface) },
+	}, nil
 }
