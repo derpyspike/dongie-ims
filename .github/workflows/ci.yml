@@ -20,6 +20,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # go.mod's go line is only the minimum that builds; what we test and
+      # release with is the toolchain line (security fixes in the Go runtime)
+      - name: Go is the toolchain go.mod names
+        run: test "$(go env GOVERSION)" = "$(sed -n 's/^toolchain //p' go.mod)"
+
       - name: gofmt
         run: test -z "$(gofmt -l $(git ls-files '*.go'))" || { gofmt -l $(git ls-files '*.go'); exit 1; }
 
@@ -58,6 +63,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      # go.mod's go line is only the minimum that builds; what we test and
+      # release with is the toolchain line (security fixes in the Go runtime)
+      - name: Go is the toolchain go.mod names
+        run: test "$(go env GOVERSION)" = "$(sed -n 's/^toolchain //p' go.mod)"
 
       - name: Build + package binary and complete source (vendored modules)
         run: sh .github/package-release.sh "$GITHUB_REF_NAME"

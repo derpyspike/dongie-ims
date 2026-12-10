@@ -1,6 +1,8 @@
 module dongie-ims
 
-go 1.26.11
+go 1.26.3
+
+toolchain go1.26.11
 
 require (
 	github.com/damonto/ims-go v0.1.4-0.20261120064507-a4642878d3a8
