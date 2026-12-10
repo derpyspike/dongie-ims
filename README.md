@@ -52,8 +52,9 @@ calls like the browser does. Off by default; dongie's Mobile tab turns it on and
 the accounts.
 
 - SIP over UDP and TCP on one port (5060), digest login, answered only for the tailnet,
-  the hotspot, USB and the stick itself. No TLS/SRTP: the tailnet or the hotspot's WPA
-  carry it
+  the hotspot, USB and the stick itself; other networks are let in with `-sip-allow`
+  (CIDRs). SIP here has no TLS and audio is plain RTP, so any network passed to
+  `-sip-allow` must be one you trust
 - Audio: G.722 (HD), else PCMA / PCMU, plain RTP on UDP 40100-40199 (the browser calls' range)
 - An incoming call rings in the browser and in every registered app; the first to answer
   gets it. Declining in an app (603) rejects the call
@@ -142,6 +143,8 @@ The binary is a static ~18 MB build and uses ~11 MB of RAM when idle. The unit c
 | `-mode-file` | `/var/lib/dongie/ims-mode` | access mode, written by dongie (see [Modes](#modes)) |
 | `-voicemail-file` | `/var/lib/dongie/ims-voicemail.json` | voicemail settings, written by dongie: `mode` off/delay/now, `delay_secs`, `greeting` none/beep/modem/fax/file (modem: a synthesized ~8 s 56K dial-up handshake; fax: a ~12 s Group 3 fax answer with real T.30 frames; both then the beep), `max_secs`, `unknown_only` (calls from contacts are left alone; dongie writes their numbers and the SIM's country code to `ims-known.json` next to this file), `persist` (flash `<state-dir>/voicemail`, else RAM `/run/dongie-ims/voicemail`; 30 messages / 20 MB max) |
 | `-sip-file` | `/var/lib/dongie/ims-sip.json` | phone apps, written by dongie: `enabled`, `port`, `accounts` as `{user, ha1}` with `ha1` = hex MD5 of `user:dongie:password` (the SIP digest hash; the password itself isn't stored). Accounts are read on every request |
+| `-sip-allow` | `""` | extra CIDRs allowed to use the SIP server, comma-separated (e.g. `192.168.1.0/24,10.0.0.0/24`); added to the tailnet/hotspot/USB/loopback set; an invalid CIDR stops startup; a very wide one (IPv4 `/8` or wider, IPv6 `/16` or wider) logs a warning at startup, since SIP has no TLS and audio is plain RTP |
+| `-bridge-allow` | `""` | extra CIDRs offered as WebRTC ICE candidates for browser calls, comma-separated (e.g. `192.168.1.0/24,10.0.0.0/24`); added to the tailnet/hotspot/USB set; an invalid CIDR stops startup |
 | `-greeting` | `/var/lib/dongie/ims-greeting.wav` | the greeting: WAV PCM 16-bit mono 16 kHz, up to 60 s (dongie's page converts uploads/recordings) |
 | `-log-level` | `info` | `debug` also turns on ims-go's SIP traces (these contain phone numbers) |
 | `-volte-pdn-type` | `ipv4v6` | IMS PDN address family: `ipv4v6` (dual stack, falls back to the family the network allows) \| `ipv4` \| `ipv6` |

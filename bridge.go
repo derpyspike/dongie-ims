@@ -53,7 +53,27 @@ type session struct {
 	closing bool
 }
 
-func newBridge(st *state, log *slog.Logger) (*bridge, error) {
+func bridgeIPFilter(extra []*net.IPNet) func(net.IP) bool {
+	nets := make([]*net.IPNet, 0, len(bridgeNets)+len(extra))
+	for _, c := range bridgeNets {
+		_, n, _ := net.ParseCIDR(c)
+		nets = append(nets, n)
+	}
+	nets = append(nets, extra...)
+	return func(ip net.IP) bool {
+		if ip == nil {
+			return false
+		}
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func newBridge(st *state, allow []*net.IPNet, log *slog.Logger) (*bridge, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeG722, ClockRate: 8000},
@@ -61,24 +81,12 @@ func newBridge(st *state, log *slog.Logger) (*bridge, error) {
 	}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
 	}
-	var nets []*net.IPNet
-	for _, c := range bridgeNets {
-		_, n, _ := net.ParseCIDR(c)
-		nets = append(nets, n)
-	}
 	se := webrtc.SettingEngine{}
 	if err := se.SetEphemeralUDPPortRange(40100, 40199); err != nil {
 		return nil, err
 	}
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
-	se.SetIPFilter(func(ip net.IP) bool {
-		for _, n := range nets {
-			if n.Contains(ip) {
-				return true
-			}
-		}
-		return false
-	})
+	se.SetIPFilter(bridgeIPFilter(allow))
 	return &bridge{log: log, st: st, api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))}, nil
 }
 

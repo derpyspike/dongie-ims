@@ -39,21 +39,23 @@ var version = "0.4.0"
 
 func main() {
 	var (
-		socket   = flag.String("socket", "/run/dongie-ims/api.sock", "unix socket for the JSON API")
-		group    = flag.String("group", "dongie", "group allowed to use the socket")
-		qmiDev   = flag.String("qmi", "/dev/wwan0qmi0", "QMI device (opened through qmi-proxy)")
-		carriers = flag.String("carriers", "", "carrier profile JSON (default: built-in Orange ES profile)")
-		imei     = flag.String("imei", "", "terminal IMEI (default: ask ModemManager)")
-		onCall   = flag.String("on-call", "ring", "incoming calls: ring (let it ring, network decides) or reject (486 Busy)")
-		stateDir = flag.String("state-dir", "/var/lib/dongie-ims", "persistent state (SIM crash guard)")
-		disabled = flag.String("disable-sims", "", "comma-separated SIM MCC+MNC codes to never touch (e.g. 26201)")
-		logLevel = flag.String("log-level", "info", "debug|info|warn|error (ims-go internals log at warn unless debug)")
-		vmFile   = flag.String("voicemail-file", "/var/lib/dongie/ims-voicemail.json", "voicemail settings, written by dongie (missing = off)")
-		greetWAV = flag.String("greeting", "/var/lib/dongie/ims-greeting.wav", "voicemail greeting: WAV, PCM 16-bit mono 16 kHz (dongie converts uploads)")
-		sipFile  = flag.String("sip-file", "/var/lib/dongie/ims-sip.json", "phone apps (SIP) settings, written by dongie (missing = off)")
-		modeFile = flag.String("mode-file", "/var/lib/dongie/ims-mode", "access mode chosen in dongie: vowifi | volte | volte+vowifi | vowifi+volte (missing = vowifi)")
-		voltePDN = flag.String("volte-pdn-type", defaultVoltePDNType, "VoLTE IMS PDN address family: ipv4v6 (dual stack, falls back to the family the network allows) | ipv4 | ipv6")
-		showVer  = flag.Bool("version", false, "print version")
+		socket      = flag.String("socket", "/run/dongie-ims/api.sock", "unix socket for the JSON API")
+		group       = flag.String("group", "dongie", "group allowed to use the socket")
+		qmiDev      = flag.String("qmi", "/dev/wwan0qmi0", "QMI device (opened through qmi-proxy)")
+		carriers    = flag.String("carriers", "", "carrier profile JSON (default: built-in Orange ES profile)")
+		imei        = flag.String("imei", "", "terminal IMEI (default: ask ModemManager)")
+		onCall      = flag.String("on-call", "ring", "incoming calls: ring (let it ring, network decides) or reject (486 Busy)")
+		stateDir    = flag.String("state-dir", "/var/lib/dongie-ims", "persistent state (SIM crash guard)")
+		disabled    = flag.String("disable-sims", "", "comma-separated SIM MCC+MNC codes to never touch (e.g. 26201)")
+		logLevel    = flag.String("log-level", "info", "debug|info|warn|error (ims-go internals log at warn unless debug)")
+		vmFile      = flag.String("voicemail-file", "/var/lib/dongie/ims-voicemail.json", "voicemail settings, written by dongie (missing = off)")
+		greetWAV    = flag.String("greeting", "/var/lib/dongie/ims-greeting.wav", "voicemail greeting: WAV, PCM 16-bit mono 16 kHz (dongie converts uploads)")
+		sipFile     = flag.String("sip-file", "/var/lib/dongie/ims-sip.json", "phone apps (SIP) settings, written by dongie (missing = off)")
+		sipAllow    = flag.String("sip-allow", "", "extra CIDRs allowed to use the SIP server, comma-separated (e.g. 192.168.1.0/24,10.0.0.0/24)")
+		bridgeAllow = flag.String("bridge-allow", "", "extra CIDRs for WebRTC ICE candidates (browser calls), comma-separated (e.g. 192.168.1.0/24,10.0.0.0/24)")
+		modeFile    = flag.String("mode-file", "/var/lib/dongie/ims-mode", "access mode chosen in dongie: vowifi | volte | volte+vowifi | vowifi+volte (missing = vowifi)")
+		voltePDN    = flag.String("volte-pdn-type", defaultVoltePDNType, "VoLTE IMS PDN address family: ipv4v6 (dual stack, falls back to the family the network allows) | ipv4 | ipv6")
+		showVer     = flag.Bool("version", false, "print version")
 	)
 	flag.Parse()
 	if *showVer {
@@ -64,8 +66,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, "-on-call must be ring or reject")
 		os.Exit(2)
 	}
+	sipAllowNets, err := parseCIDRs(strings.Split(*sipAllow, ","))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "-sip-allow: %v\n", err)
+		os.Exit(2)
+	}
+	bridgeAllowNets, err := parseCIDRs(strings.Split(*bridgeAllow, ","))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "-bridge-allow: %v\n", err)
+		os.Exit(2)
+	}
 	lvl := parseLevel(*logLevel)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+	for _, n := range sipAllowNets {
+		if wideCIDR(n) {
+			log.Warn("sip-allow: very wide network allowed to use SIP; SIP has no TLS and audio is plain RTP, so only trust networks you control", "cidr", n.String())
+		}
+	}
 	// ims-go is chatty at info and logs phone numbers there; keep it at warn
 	// unless we are explicitly debugging (journal lives on eMMC).
 	imsLevel := slog.LevelWarn
@@ -94,14 +111,14 @@ func main() {
 
 	st := newState(*onCall)
 	guard := newSIMGuard(*stateDir, *disabled, log)
-	br, err := newBridge(st, log)
+	br, err := newBridge(st, bridgeAllowNets, log)
 	if err != nil {
 		log.Error("webrtc", "err", err)
 		os.Exit(1)
 	}
 	reload := make(chan struct{}, 1)
 	vm := &voicemail{st: st, log: log, configPath: *vmFile, greeting: *greetWAV, flashDir: filepath.Join(*stateDir, "voicemail")}
-	sp := newSIPServer(imsBackend{st: st, br: br}, *sipFile, log)
+	sp := newSIPServer(imsBackend{st: st, br: br}, *sipFile, sipAllowNets, log)
 	go sp.run(ctx)
 	srv, err := serveAPI(*socket, *group, st, br, vm, sp, reload, log)
 	if err != nil {

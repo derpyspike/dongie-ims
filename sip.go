@@ -5,12 +5,14 @@ package main
 // Phone apps: a small SIP registrar and call endpoint, so a softphone
 // (Linphone, Zoiper, ... or an Asterisk) can take and make the SIM's calls
 // like the browser does. Reachable only from the tailnet, the hotspot and USB
-// (bridgeNets) and from the stick itself; plain SIP over UDP/TCP with digest
-// login, plain RTP (G.722, or G.711) on the browser calls' port range.
+// (bridgeNets) and from the stick itself, plus extra CIDRs from -sip-allow;
+// plain SIP over UDP/TCP with digest login, plain RTP (G.722, or G.711) on the
+// browser calls' port range.
 //
 // dongie writes the settings (-sip-file): on/off, port and the accounts as
 // HA1 hashes, so no password is stored. Accounts are read on every request;
-// only on/off and the port need POST /v1/sip/reload.
+// only on/off and the port need POST /v1/sip/reload. The peer allowlist is
+// fixed at startup by -sip-allow and never read from the settings.
 
 import (
 	"context"
@@ -75,6 +77,35 @@ func (c sipConfig) ha1(user string) string {
 	return ""
 }
 
+// parseCIDRs parses CIDR strings (empty ones are skipped). The error names the
+// first one that isn't a CIDR.
+func parseCIDRs(cidrs []string) ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", c, err)
+		}
+		nets = append(nets, n)
+	}
+	return nets, nil
+}
+
+// wideCIDR: a prefix so broad that allowing it trusts most of the internet
+// (IPv4 /8 or wider, IPv6 /16 or wider). SIP here has no TLS and its audio is
+// plain RTP, so such a network deserves a startup warning.
+func wideCIDR(n *net.IPNet) bool {
+	ones, bits := n.Mask.Size()
+	if bits == 32 {
+		return ones <= 8
+	}
+	return ones <= 16
+}
+
 // voiceCall is the part of an ims-go call the app leg uses.
 type voiceCall interface {
 	Media() imsvoice.NegotiatedMedia
@@ -106,8 +137,9 @@ var sipNets = func() []*net.IPNet {
 	return out
 }()
 
-// sipPeerOK: only the tailnet, the hotspot, USB and the stick itself.
-func sipPeerOK(ip net.IP) bool {
+// sipPeerOK: the tailnet, the hotspot, USB, the stick itself and the extra
+// CIDRs; a nil ip (unknown source) is never allowed.
+func sipPeerOK(ip net.IP, extra []*net.IPNet) bool {
 	if ip == nil {
 		return false
 	}
@@ -115,6 +147,11 @@ func sipPeerOK(ip net.IP) bool {
 		return true
 	}
 	for _, n := range sipNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	for _, n := range extra {
 		if n.Contains(ip) {
 			return true
 		}
@@ -141,6 +178,7 @@ type sipServer struct {
 	log        *slog.Logger
 	be         sipBackend
 	configPath string
+	nets       []*net.IPNet // -sip-allow, fixed at startup
 	secret     []byte
 	reloadCh   chan struct{}
 
@@ -155,10 +193,16 @@ type sipServer struct {
 	fails     map[string]*authFail
 }
 
-func newSIPServer(be sipBackend, configPath string, log *slog.Logger) *sipServer {
+func newSIPServer(be sipBackend, configPath string, allow []*net.IPNet, log *slog.Logger) *sipServer {
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret)
-	return &sipServer{log: log, be: be, configPath: configPath, secret: secret, reloadCh: make(chan struct{}, 1), fails: map[string]*authFail{}}
+	return &sipServer{log: log, be: be, configPath: configPath, nets: allow, secret: secret, reloadCh: make(chan struct{}, 1), fails: map[string]*authFail{}}
+}
+
+// peerOK: the sender may talk to us (see sipPeerOK); the extra CIDRs are the
+// ones parsed from -sip-allow at startup, so no file is read per packet.
+func (s *sipServer) peerOK(ip net.IP) bool {
+	return sipPeerOK(ip, s.nets)
 }
 
 func (s *sipServer) reload() {
@@ -305,7 +349,7 @@ func (s *sipServer) peer(req *sip.Request) net.IP {
 	if err != nil {
 		return nil
 	}
-	if ip := net.ParseIP(host); sipPeerOK(ip) {
+	if ip := net.ParseIP(host); s.peerOK(ip) {
 		return ip
 	}
 	return nil
@@ -737,7 +781,7 @@ func (s *sipServer) onReinvite(req *sip.Request, tx sip.ServerTransaction) {
 			return
 		}
 		hold = info.hold
-		if _, cur, _ := x.leg.get(); cur != nil && sipPeerOK(info.remote.IP) {
+		if _, cur, _ := x.leg.get(); cur != nil && s.peerOK(info.remote.IP) {
 			// keep the codec when the app still lists it, else take its first
 			f := info.fmts[0]
 			for _, o := range info.fmts {
