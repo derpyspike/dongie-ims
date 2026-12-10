@@ -281,8 +281,18 @@ func (a *appAudio) run(ctx context.Context, to *net.UDPAddr, key bool) {
 		dec := g722.NewDecoder()
 		buf := make([]byte, 1500)
 		for {
+			// The test's calls share one socket. A reader that outlived its
+			// call would take the next call's packets (all of them on one
+			// CPU), so it wakes up regularly and leaves when its call is over.
+			_ = a.conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 			n, _, err := a.conn.ReadFromUDP(buf)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
 				return
 			}
 			var p rtp.Packet
