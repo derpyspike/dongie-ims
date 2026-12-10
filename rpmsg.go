@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,7 +30,41 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const data6Channel = "DATA6_CNTL"
+// wwanSMDChannels maps a bam-dmux channel index (wwanN) to its paired MSM8916
+// SMD QMI control channel. The SMD control channels are not contiguous:
+// DATA10_CNTL and DATA11_CNTL do not exist.
+var wwanSMDChannels = [...]string{
+	"DATA5_CNTL",  // wwan0
+	"DATA6_CNTL",  // wwan1
+	"DATA7_CNTL",  // wwan2
+	"DATA8_CNTL",  // wwan3
+	"DATA9_CNTL",  // wwan4
+	"DATA12_CNTL", // wwan5
+	"DATA13_CNTL", // wwan6
+	"DATA14_CNTL", // wwan7
+}
+
+const volteMaxWwan = len(wwanSMDChannels) - 1 // bam-dmux exposes wwan0..wwan7
+
+// smdChannelForWwan maps a bam-dmux netdev name (wwan0..wwan7) to its paired
+// MSM8916 SMD QMI control channel (wwanSMDChannels).
+func smdChannelForWwan(iface string) (string, error) {
+	raw, ok := strings.CutPrefix(iface, "wwan")
+	if !ok || raw == "" {
+		return "", fmt.Errorf("unsupported VoLTE interface %q (expected wwan0..wwan%d)", iface, volteMaxWwan)
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > volteMaxWwan {
+		return "", fmt.Errorf("unsupported VoLTE interface %q (expected wwan0..wwan%d)", iface, volteMaxWwan)
+	}
+	return wwanSMDChannels[n], nil
+}
+
+// hasSMDChannel reports whether the modem exposes the given SMD channel.
+func hasSMDChannel(channel string) bool {
+	devs, _ := filepath.Glob("/sys/bus/rpmsg/devices/*." + channel + ".*")
+	return len(devs) > 0
+}
 
 // _IOW(0xb5, 0x1, struct rpmsg_endpoint_info{char name[32]; u32 src; u32 dst;})
 const rpmsgCreateEptIoctl = 1<<30 | 40<<16 | 0xb5<<8 | 1
@@ -74,12 +109,12 @@ func modemCtrl(channel string) (string, error) {
 	return "", fmt.Errorf("no rpmsg_ctrl for edge %s", edge)
 }
 
-// data6Endpoint returns the /dev/rpmsgN for DATA6_CNTL, creating it if needed.
-func data6Endpoint() (string, error) {
-	if dev := existingEndpoint(data6Channel); dev != "" {
+// rpmsgEndpoint returns the /dev/rpmsgN for channel, creating it if needed.
+func rpmsgEndpoint(channel string) (string, error) {
+	if dev := existingEndpoint(channel); dev != "" {
 		return dev, nil
 	}
-	ctrl, err := modemCtrl(data6Channel)
+	ctrl, err := modemCtrl(channel)
 	if err != nil {
 		return "", err
 	}
@@ -89,12 +124,12 @@ func data6Endpoint() (string, error) {
 	}
 	defer unix.Close(fd)
 	info := rpmsgEndpointInfo{Src: 0xffffffff, Dst: 0xffffffff}
-	copy(info.Name[:], data6Channel)
+	copy(info.Name[:], channel)
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), rpmsgCreateEptIoctl, uintptr(unsafe.Pointer(&info))); errno != 0 {
-		return "", fmt.Errorf("creating %s endpoint on %s: %w", data6Channel, ctrl, errno)
+		return "", fmt.Errorf("creating %s endpoint on %s: %w", channel, ctrl, errno)
 	}
 	for i := 0; i < 50; i++ {
-		if dev := existingEndpoint(data6Channel); dev != "" {
+		if dev := existingEndpoint(channel); dev != "" {
 			if _, err := os.Stat(dev); err == nil {
 				return dev, nil
 			}

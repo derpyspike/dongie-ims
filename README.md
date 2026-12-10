@@ -78,31 +78,53 @@ the accounts.
 
 ## VoLTE
 
-The MSM8916 modem has a second QMI control channel, `DATA6_CNTL`, whose data goes to
-bam-dmux channel 1 (`wwan1`). dongie-ims runs the IMS PDN there, next to
-ModemManager's internet connection on DATA5 (`wwan0qmi0` / `wwan0`). The approach is
-from [damonto/sigmo](https://github.com/damonto/sigmo)'s "Qualcomm 410" data path (MIT):
+The MSM8916 modem has several SMD QMI control channels, each paired with a bam-dmux
+netdev: `DATA5_CNTL` → `wwan0`, `DATA6_CNTL` → `wwan1`, `DATA7_CNTL` → `wwan2`,
+`DATA8_CNTL` → `wwan3`, `DATA9_CNTL` → `wwan4`, `DATA12_CNTL` → `wwan5`,
+`DATA13_CNTL` → `wwan6`, `DATA14_CNTL` → `wwan7`. The channels are not contiguous:
+`DATA10_CNTL` and `DATA11_CNTL` don't exist. ModemManager's internet connection uses
+DATA5 (`wwan0qmi0` / `wwan0`); dongie-ims runs the IMS PDN on one of the others.
+The approach is from [damonto/sigmo](https://github.com/damonto/sigmo)'s "Qualcomm
+410" data path (MIT):
 
-1. `DATA6_CNTL` as an rpmsg_char endpoint (`RPMSG_CREATE_EPT_IOCTL` on the modem edge's
-   `/dev/rpmsg_ctrlN` → `/dev/rpmsgN`). The mainline kernel has no QMI device for it.
-   ModemManager must ignore it: [`deploy/78-mm-ignore-rpmsg-ept.rules`](deploy/78-mm-ignore-rpmsg-ept.rules),
-   otherwise it makes DATA6 its primary port and LTE data stops.
+1. The chosen `DATA<N>_CNTL` channel as an rpmsg_char endpoint
+   (`RPMSG_CREATE_EPT_IOCTL` on the modem edge's `/dev/rpmsg_ctrlN` → `/dev/rpmsgN`).
+   The mainline kernel has no QMI device for it. ModemManager must ignore it:
+   [`deploy/78-mm-ignore-rpmsg-ept.rules`](deploy/78-mm-ignore-rpmsg-ept.rules),
+   otherwise it makes the channel its primary port and LTE data stops.
 2. The endpoint resets the channel when closed, so one session keeps it open. rpmsg
    returns whole messages per `read()`; a small adapter feeds wwan-go's framing.
-3. WDA link layer **raw-IP** (DATA6 defaults to 802.3), a persistent 3GPP profile for
-   APN `ims` with **dual-stack PDP (`ipv4v6`)** and **P-CSCF via PCO** (without it the
-   modem returns no P-CSCF), the P-Access-Network-Info from the serving cell.
-   wwan-go retries a dual-stack call with the family the network allows (verbose
-   reasons 6,50 / 6,51), so IPv4-only and IPv6-only IMS APNs both work; `-volte-pdn-type`
-   overrides the request (`ipv4v6` default, or `ipv4` / `ipv6`).
-4. `wwan1` (moved out of the `null` netns that OpenStick-Builder parks it in) gets the
-   PDN address as a point-to-point link; sockets on it use routing table 1006. The
-   gateway host route goes into table 1006 before the default route (the kernel
-   validates the default route's gateway against the same table). The main routing
-   table isn't touched.
+3. WDA link layer **raw-IP** (the SMD data channels default to 802.3), a persistent
+   3GPP profile for APN `ims` with **dual-stack PDP (`ipv4v6`)** and **P-CSCF via
+   PCO** (without it the modem returns no P-CSCF), the P-Access-Network-Info from the
+   serving cell. wwan-go retries a dual-stack call with the family the network allows
+   (verbose reasons 6,50 / 6,51), so IPv4-only and IPv6-only IMS APNs both work;
+   `-volte-pdn-type` overrides the request (`ipv4v6` default, or `ipv4` / `ipv6`).
+4. The paired `wwanN` (moved out of the `null` netns that OpenStick-Builder parks it
+   in) gets the PDN address as a point-to-point link; sockets on it use routing table
+   1006. The gateway host route goes into table 1006 before the default route (the
+   kernel validates the default route's gateway against the same table). The main
+   routing table isn't touched.
 5. IPsec (sec-agree) to the P-CSCF: ims-go does ESP in userspace over a raw socket, so
    no kernel xfrm/ESP is needed. [`patches/ims-go-esp-numeric.patch`](patches/ims-go-esp-numeric.patch)
    opens it as `ip4:50`: the static build can't resolve `ip4:esp` on the stick.
+
+### Interface selection
+
+By default dongie-ims scans `wwan1`..`wwan7` (skipping `wwan0`, which carries the
+internet uplink) and uses the first interface whose SMD control channel exists on the
+modem and which is not already carrying another uplink. Before and after moving the
+interface out of the `null` netns it checks for a live non-IMS address or default
+route, and skips a busy interface, so VoLTE never flushes the system's internet
+connection. `-volte-iface` pins the interface (e.g. `-volte-iface wwan2`) and still
+refuses it with an error if it is busy or its SMD channel is missing.
+
+Auto-select only sees an interface as busy once the internet connection is already
+up. On images where the internet uplink lands on `wwan1` (e.g. some
+msm8916-openwrt boards), the scan can reach `wwan1` before ModemManager has brought
+the uplink up and take it for VoLTE, racing the boot order. There, set
+`-volte-iface` explicitly (e.g. `-volte-iface wwan2`) so the IMS PDN never competes
+with the internet uplink.
 
 ### Modes
 
@@ -148,6 +170,7 @@ The binary is a static ~18 MB build and uses ~11 MB of RAM when idle. The unit c
 | `-greeting` | `/var/lib/dongie/ims-greeting.wav` | the greeting: WAV PCM 16-bit mono 16 kHz, up to 60 s (dongie's page converts uploads/recordings) |
 | `-log-level` | `info` | `debug` also turns on ims-go's SIP traces (these contain phone numbers) |
 | `-volte-pdn-type` | `ipv4v6` | IMS PDN address family: `ipv4v6` (dual stack, falls back to the family the network allows) \| `ipv4` \| `ipv6` |
+| `-volte-iface` | auto (`wwan1`..`wwan7`) | VoLTE interface; pins the bam-dmux netdev (e.g. `wwan2`), which still must be free. Auto-select skips `wwan0` and any interface already carrying an uplink |
 
 ## API (unix socket only)
 

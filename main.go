@@ -55,6 +55,7 @@ func main() {
 		bridgeAllow = flag.String("bridge-allow", "", "extra CIDRs for WebRTC ICE candidates (browser calls), comma-separated (e.g. 192.168.1.0/24,10.0.0.0/24)")
 		modeFile    = flag.String("mode-file", "/var/lib/dongie/ims-mode", "access mode chosen in dongie: vowifi | volte | volte+vowifi | vowifi+volte (missing = vowifi)")
 		voltePDN    = flag.String("volte-pdn-type", defaultVoltePDNType, "VoLTE IMS PDN address family: ipv4v6 (dual stack, falls back to the family the network allows) | ipv4 | ipv6")
+		volteIface  = flag.String("volte-iface", "", "VoLTE network interface (default: auto-select first free wwan1..wwan7)")
 		showVer     = flag.Bool("version", false, "print version")
 	)
 	flag.Parse()
@@ -171,7 +172,7 @@ func main() {
 			}
 		}(idx > 0)
 		started := time.Now()
-		err := runSession(sctx, access, st, br, vm, sp, guard, sessionConfig{qmiDev: *qmiDev, imei: *imei, profiles: &profiles, log: log, imsLog: imsLog, voltePDNType: *voltePDN})
+		err := runSession(sctx, access, st, br, vm, sp, guard, sessionConfig{qmiDev: *qmiDev, imei: *imei, profiles: &profiles, log: log, imsLog: imsLog, voltePDNType: *voltePDN, volteIface: *volteIface})
 		close(done)
 		cancel()
 		if ctx.Err() != nil {
@@ -253,6 +254,7 @@ type sessionConfig struct {
 	log          *slog.Logger
 	imsLog       *slog.Logger
 	voltePDNType string
+	volteIface   string
 }
 
 // runSession opens the modem, registers and serves events until the client
