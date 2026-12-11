@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"dongie-ims/g722"
 )
@@ -180,4 +181,27 @@ func readVMConfigFrom(t *testing.T, js string) vmConfig {
 		t.Fatal(err)
 	}
 	return readVMConfig(p)
+}
+
+// The recording covers the greeting too; vmLead says where the message starts.
+func TestVMLead(t *testing.T) {
+	first := time.Unix(1000, 0)
+	end := func(secs float64) int64 { return first.Add(time.Duration(secs * float64(time.Second))).UnixNano() }
+	for _, c := range []struct {
+		name    string
+		first   time.Time
+		end     int64
+		samples int
+		want    int
+	}{
+		{"message after a 12.9 s greeting", first, end(12.9), 30 * 16000, 206400},
+		{"hung up during the greeting", first, 0, 5 * 16000, 5 * 16000},
+		{"greeting ended after the last audio", first, end(12.9), 8 * 16000, 8 * 16000},
+		{"first audio only after the greeting", first, end(-2), 9 * 16000, 0},
+		{"no audio at all", time.Time{}, end(12.9), 0, 0},
+	} {
+		if got := vmLead(c.first, c.end, c.samples); got != c.want {
+			t.Errorf("%s: lead %d, want %d", c.name, got, c.want)
+		}
+	}
 }

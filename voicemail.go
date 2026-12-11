@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"dongie-ims/g722"
@@ -119,9 +120,12 @@ type vmMeta struct {
 	CallID uint64 `json:"call"`
 	From   string `json:"from"`
 	At     int64  `json:"at"`
-	Secs   int    `json:"secs"`
-	Codec  string `json:"codec"`
-	Stored string `json:"stored"` // flash | ram
+	Secs   int    `json:"secs"` // the whole recording
+	// how far into the recording the greeting ended and the message starts;
+	// equal to secs when the caller hung up during the greeting
+	GreetingSecs int    `json:"greeting_secs"`
+	Codec        string `json:"codec"`
+	Stored       string `json:"stored"` // flash | ram
 }
 
 type voicemail struct {
@@ -172,8 +176,8 @@ func (v *voicemail) maybeTake(ctx context.Context, id uint64, in ims.IncomingCal
 		v.log.Warn("voicemail: recording", "id", id, "err", err)
 	}
 	if meta != nil {
-		v.st.setVoicemail(id, meta.ID, meta.Secs)
-		v.log.Info("voicemail: saved", "id", id, "secs", meta.Secs, "stored", meta.Stored)
+		v.st.setVoicemail(id, meta.ID, meta.Secs-meta.GreetingSecs) // the call list and the notification get the message's length
+		v.log.Info("voicemail: saved", "id", id, "secs", meta.Secs, "greeting_secs", meta.GreetingSecs, "stored", meta.Stored)
 	}
 }
 
@@ -241,22 +245,9 @@ func (v *voicemail) record(ctx context.Context, call *imsvoice.Call, cfg vmConfi
 		}
 	}()
 
-	// receiver: only what comes after the greeting is the message
-	ended := time.NewTicker(250 * time.Millisecond)
-	defer ended.Stop()
-wait:
-	for {
-		select {
-		case <-greetingDone:
-			break wait
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ended.C:
-			if v.st.callEnded(id) {
-				return nil, nil // hung up during the greeting
-			}
-		}
-	}
+	// receiver: the whole call is recorded, the greeting's time too, so what
+	// the caller says over the greeting is kept. greeting_secs in the entry
+	// says where the message starts
 	vmID := fmt.Sprintf("%d-%d", time.Now().Unix(), id)
 	dir := vmRAMDir
 	stored := "ram"
@@ -279,13 +270,36 @@ wait:
 	haveTS := false
 	perSample := float64(16000) / float64(codec.clock())
 	silence := make([]int16, frame16k)
-	rctx, rcancel := context.WithTimeout(ctx, time.Duration(cfg.MaxSecs)*time.Second)
+	// the maximum length counts from the end of the greeting
+	rctx, rcancel := context.WithCancel(ctx)
 	defer rcancel()
+	var greetingEnd atomic.Int64 // unix ns, 0 while it plays
+	go func() {
+		select {
+		case <-greetingDone:
+			greetingEnd.Store(time.Now().UnixNano())
+		case <-rctx.Done():
+			return
+		}
+		select {
+		case <-time.After(time.Duration(cfg.MaxSecs) * time.Second):
+			rcancel()
+		case <-rctx.Done():
+		}
+	}()
+	var first time.Time
 	pt := codec.media.PayloadType
 	for {
 		raw, _, err := call.ReadRTP(rctx)
 		if err != nil {
-			break // caller hung up, or max length reached
+			if rctx.Err() != nil || v.st.callEnded(id) {
+				break // caller hung up, or max length reached
+			}
+			select { // the media isn't up yet: try again
+			case <-rctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
 		}
 		var p imsvoice.RTPPacket
 		if len(raw) < 12 || raw[0]>>6 != 2 || p.UnmarshalBinary(raw) != nil || p.PayloadType != pt {
@@ -293,6 +307,7 @@ wait:
 		}
 		if !haveTS {
 			ts0, haveTS = p.Timestamp, true
+			first = time.Now()
 		}
 		if want := int(float64(p.Timestamp-ts0) * perSample); want > samples && want-samples < 16000*30 {
 			for gap := want - samples; gap > 0; gap -= frame16k {
@@ -311,15 +326,26 @@ wait:
 	secs := samples / 16000
 	if secs < 1 {
 		_ = os.Remove(filepath.Join(dir, vmID+".g722"))
-		return nil, nil // hung up right after the beep: nothing to keep
+		return nil, nil // under a second of audio: nothing to keep
 	}
-	meta := &vmMeta{ID: vmID, CallID: id, From: from, At: time.Now().Unix() - int64(secs), Secs: secs, Codec: codec.name(), Stored: stored}
+	lead := vmLead(first, greetingEnd.Load(), samples)
+	meta := &vmMeta{ID: vmID, CallID: id, From: from, At: time.Now().Unix() - int64(secs), Secs: secs, GreetingSecs: lead / 16000, Codec: codec.name(), Stored: stored}
 	b, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(dir, vmID+".json"), b, 0o640); err != nil {
 		return nil, err
 	}
 	v.prune()
 	return meta, nil
+}
+
+// vmLead is how many of a recording's samples (16 kHz) came before the end
+// of the greeting: all of them when the greeting never ended (end == 0).
+func vmLead(first time.Time, end int64, samples int) int {
+	if end == 0 || first.IsZero() {
+		return samples
+	}
+	lead := int(time.Unix(0, end).Sub(first).Seconds() * 16000)
+	return max(0, min(lead, samples))
 }
 
 // list returns the stored voicemails, newest first.

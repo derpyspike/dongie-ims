@@ -74,7 +74,7 @@ the accounts.
 | VoLTE (IMS PDN on the modem) | ✅ registration in ~1-1.5 s, incoming call answered with AMR-WB (echo test, 2026-11-26, Orange ES) |
 | Fallback between VoWiFi and VoLTE | ✅ VoWiFi blocked → VoLTE registered ~10 s later; primary retried every 15 min while no call is up |
 | Phone apps (SIP) | 🧪 new: tested against pjsua and in unit tests (register, calls both ways, audio, keys); not yet with a real call on the network |
-| Voicemail on the stick | ✅ takes unanswered calls (after N s or at once), greeting (own WAV / dial-up modem or fax handshake / beep / none), records until hang-up (max 10-300 s); 16.5 s message from a 17.5 s call kept its pauses (2026-11-26) |
+| Voicemail on the stick | ✅ takes unanswered calls (after N s or at once), greeting (own WAV / dial-up modem or fax handshake / beep / none), records the whole call from the pick-up, the greeting's time too, until hang-up (max 10-300 s after the greeting); 16.5 s message from a 17.5 s call kept its pauses (2026-11-26) |
 
 ## VoLTE
 
@@ -186,7 +186,7 @@ curl --unix-socket /run/dongie-ims/api.sock http://x/v1/status
 |---|---|
 | `GET /v1/status` | `access` (vowifi/volte), `mode`, `fallback`, `registered`, `since`, `registrations`, `msisdn`, `inner_ip`, `pcscf`, `last_error`, … |
 | `POST /v1/mode/reload` | re-read the mode file and switch now (ends the current session) |
-| `GET /v1/voicemail` | recordings (`id`, `from`, `at`, `secs`, `codec`, `stored`) + settings |
+| `GET /v1/voicemail` | recordings (`id`, `from`, `at`, `secs`, `greeting_secs`: where the message starts in the recording (equal to `secs`: the caller hung up during the greeting), `codec`, `stored`) + settings |
 | `GET /v1/voicemail/{id}.wav` | a recording as WAV (16 kHz mono; stored as G.722) |
 | `DELETE /v1/voicemail/{id}` | delete one |
 | `GET /v1/sip` | phone apps: `enabled`, `listening`, `port`, `error`, `apps` (`user`, `agent`, `addr`, `transport`, `expires`), `call` / `call_user` |
