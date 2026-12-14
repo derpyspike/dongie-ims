@@ -35,7 +35,7 @@ import (
 //go:embed carriers.json
 var defaultCarriers []byte
 
-var version = "0.5.2"
+var version = "0.5.3"
 
 func main() {
 	var (
